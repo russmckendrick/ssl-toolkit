@@ -30,8 +30,10 @@ jobs:
         run: |
           mkdir -p build
           VERSION=${{ steps.version.outputs.version }}
-          curl -L --fail -o build/ssl-toolkit-darwin-amd64.sha256 https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-darwin-amd64.sha256
-          curl -L --fail -o build/ssl-toolkit-darwin-arm64.sha256 https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-darwin-arm64.sha256
+          for artifact in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64; do
+            curl -L --fail -o "build/ssl-toolkit-${artifact}.sha256" \
+              "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-${artifact}.sha256"
+          done
 
       - name: Clone homebrew-tap
         uses: actions/checkout@v4
@@ -44,8 +46,10 @@ jobs:
         run: |
           VERSION=${{ steps.version.outputs.version }}
           echo "Updating formula for version: ${VERSION}"
-          AMD64_SHA=$(cat build/ssl-toolkit-darwin-amd64.sha256 | cut -d' ' -f1)
-          ARM64_SHA=$(cat build/ssl-toolkit-darwin-arm64.sha256 | cut -d' ' -f1)
+          DARWIN_AMD64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-darwin-amd64.sha256)
+          DARWIN_ARM64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-darwin-arm64.sha256)
+          LINUX_AMD64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-linux-amd64.sha256)
+          LINUX_ARM64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-linux-arm64.sha256)
 
           cd homebrew-tap
           mkdir -p Formula
@@ -59,19 +63,28 @@ jobs:
             on_macos do
               if Hardware::CPU.arm?
                 url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-darwin-arm64"
-                sha256 "${ARM64_SHA}"
+                sha256 "${DARWIN_ARM64_SHA}"
               else
                 url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-darwin-amd64"
-                sha256 "${AMD64_SHA}"
+                sha256 "${DARWIN_AMD64_SHA}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-linux-arm64"
+                sha256 "${LINUX_ARM64_SHA}"
+              else
+                url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-linux-amd64"
+                sha256 "${LINUX_AMD64_SHA}"
               end
             end
 
             def install
-              if Hardware::CPU.arm?
-                bin.install "ssl-toolkit-darwin-arm64" => "ssl-toolkit"
-              else
-                bin.install "ssl-toolkit-darwin-amd64" => "ssl-toolkit"
-              end
+              os = OS.mac? ? "darwin" : "linux"
+              arch = Hardware::CPU.arm? ? "arm64" : "amd64"
+
+              bin.install "ssl-toolkit-#{os}-#{arch}" => "ssl-toolkit"
             end
 
             test do
