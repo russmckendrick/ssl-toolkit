@@ -1,256 +1,159 @@
-# SSL-Toolkit
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/lockup-dark.svg">
+    <img src="assets/brand/lockup-light.svg" alt="ssl-toolkit" height="48">
+  </picture>
+</p>
 
-A comprehensive SSL/TLS diagnostic tool built in Rust. When run with no arguments, presents an interactive main menu for domain checks and certificate file operations, with all results displayed in a scrollable TUI pager. Also supports direct CLI usage with flags and subcommands for scripting and CI/CD.
+Point it at a server. It tries every version and cipher, checks the certificates, gives you a grade and tells you which lines to change. Use it full screen, or as plain commands in scripts and CI.
 
-## Features
-
-- **Interactive Main Menu**: Top-level menu offering domain checks, certificate inspection, verification, conversion, and quit — all with results in a scrollable TUI pager, themed with the Tokyo Night Storm palette
-- **Certificate File Operations**: Inspect, verify (key-pair matching and chain validation), and convert (PEM/DER/PKCS#12) certificate files — available from the menu or via the `cert` subcommand
-- **File Path Autocomplete**: Tab-completion on all file path prompts with directories sorted first, dotfile hiding, and cross-platform support
-- **Graceful Ctrl+C Handling**: Clean exit at any prompt with no error messages
-- **Non-Interactive Mode**: Automated checks for scripting and CI/CD pipelines
-- **JSON Output**: Machine-readable output for integration with other tools
-- **Quiet Mode**: Minimal output showing just the overall grade
-- **Multi-Provider DNS Resolution**: Compare results from Google, Cloudflare, OpenDNS, and system resolver
-- **Certificate Analysis**: Parse and validate X.509 certificates with chain verification
-- **Certificate Comparison**: Compare certificates across multiple IPs for consistency
-- **Grade Scoring**: Overall security grade (A+ through F) based on weighted check results
-- **Protocol Detection**: Identify supported TLS versions (1.0, 1.1, 1.2, 1.3)
-- **Cipher Suite Analysis**: Enumerate and evaluate cipher suites
-- **WHOIS Lookup**: Domain registration information with rate limiting
-- **HTML Reports**: Self-contained reports with embedded styles and downloadable certificates
-- **Calendar Reminders**: iCal export with certificate expiry reminders
-
-## Installation
-
-### Homebrew (macOS)
+[![ssl-toolkit checking example.com: every cipher it accepts, and who would stop connecting without it](assets/media/x-post.png)](https://www.ssl-toolkit.dev/)
 
 ```bash
-brew tap russmckendrick/tap
-brew install ssl-toolkit
-```
-
-### From GitHub Releases
-
-Pre-built binaries are available for Linux (x86_64), macOS (x86_64, Apple Silicon), and Windows (x86_64) on the [Releases](https://github.com/russmckendrick/ssl-toolkit/releases) page. Download the appropriate binary for your platform and add it to your `PATH`.
-
-### From Source
-
-```bash
-# Clone the repository
-git clone https://github.com/russmckendrick/ssl-toolkit.git
-cd ssl-toolkit
-
-# Build with cargo
-cargo build --release
-
-# Install to PATH
-cargo install --path .
-```
-
-## Usage
-
-### Interactive Menu Mode
-
-```bash
-# Launch the interactive menu
-ssl-toolkit
-```
-
-This displays a banner and a top-level menu:
-
-```
-? What would you like to do?
-❯ Check a domain
-  Inspect certificate file(s)
-  Verify certificate & key
-  Convert certificate format
-  Quit
-```
-
-Each option prompts for the required inputs, runs the operation, and displays results in the scrollable pager. After each operation you can return to the menu or quit.
-
-### Direct Domain Check
-
-```bash
-# Launch with pre-filled domain (skips menu, goes straight to domain check)
+brew install russmckendrick/tap/ssl-toolkit
 ssl-toolkit -d example.com
 ```
 
-### Certificate File Operations (subcommand)
+The docs are at [ssl-toolkit.dev/docs](https://www.ssl-toolkit.dev/docs/).
+
+## What it does
+
+**Finds what's wrong.** It tries SSLv3 to TLS 1.3, every cipher and every key exchange group, including post-quantum X25519MLKEM768. It checks the certificate chain, and whether anything in it has been revoked. It also looks at redirects, HSTS and security headers, and at CAA, DNSSEC and DANE in DNS. Mail servers, LDAP and PostgreSQL work too, through STARTTLS.
+
+**Helps you fix it.** Switch fixes on and watch the grade move before you touch the server, then copy the settings for nginx, Apache, Caddy or HAProxy. Before you drop a cipher, see which of 24 browsers and libraries would stop connecting.
+
+**Keeps an eye on it.** Put your servers on a watchlist and see when everything expires. Results are kept, so you can see what changed since last time, or compare two servers.
+
+**Sorts out the rest.** Look up DNS records, compare public resolvers and question each name server. Read, match, verify and convert certificate files, or create keys, signing requests and self-signed certificates. Save results as HTML, Markdown, JSON, calendar reminders or PEM.
+
+## Install
+
+On macOS or Linux, with Homebrew:
 
 ```bash
-# Inspect certificate file(s)
-ssl-toolkit cert info cert.pem
-ssl-toolkit cert info cert.pem chain.pem --json
-
-# Verify key matches certificate
-ssl-toolkit cert verify --cert cert.pem --key key.pem
-
-# Validate certificate chain
-ssl-toolkit cert verify --chain chain.pem --hostname example.com
-
-# Convert between PEM, DER, and PKCS#12
-ssl-toolkit cert convert cert.pem --to der
-ssl-toolkit cert convert cert.pem --to der -o cert.der
-ssl-toolkit cert convert --to p12 --cert c.pem --key k.pem
-ssl-toolkit cert convert bundle.p12 --to pem --password pass
+brew install russmckendrick/tap/ssl-toolkit
 ```
 
-### Non-Interactive Mode
+Or download it from the [releases page](https://github.com/russmckendrick/ssl-toolkit/releases): Linux (x86_64 and ARM64), macOS (Intel and Apple silicon) and Windows (x86_64).
+
+Or build it, with Rust 1.88 or newer. It doesn't need a system TLS library.
 
 ```bash
-# Basic check
-ssl-toolkit -d example.com --non-interactive
-
-# JSON output
-ssl-toolkit -d example.com --json
-
-# Quiet mode (grade only)
-ssl-toolkit -d example.com --quiet
-
-# Generate HTML report
-ssl-toolkit -d example.com --non-interactive -o report.html
-
-# Override IP address (bypass DNS)
-ssl-toolkit -d example.com -i 192.168.1.100 --non-interactive
-
-# Custom port
-ssl-toolkit -d example.com -p 8443 --non-interactive
-
-# Skip WHOIS lookup
-ssl-toolkit -d example.com --non-interactive --skip-whois
+cargo install --locked --git https://github.com/russmckendrick/ssl-toolkit
 ```
 
-### Exit Codes
+## Full screen
 
-- `0` - All checks passed
-- `1` - Warning (e.g., certificate expiring soon)
-- `2` - Failure (e.g., certificate expired, connection failed)
-
-## CLI Options
-
-| Option | Short | Description |
-|--------|-------|-------------|
-| `--domain` | `-d` | Domain name to check |
-| `--ip` | `-i` | Override IP address (bypass DNS) |
-| `--port` | `-p` | Port to connect to (default: 443 if not specified) |
-| `--non-interactive` | | Skip interactive prompts, auto-select first IP |
-| `--json` | | Output results as JSON (implies non-interactive) |
-| `--quiet` | `-q` | Minimal output - just the grade |
-| `--output` | `-o` | Output HTML report to path |
-| `--verbose` | `-v` | Show detailed check information |
-| `--skip-whois` | | Skip WHOIS lookup |
-| `--timeout` | | Connection timeout in seconds (default: 10) |
-| `--config` | | Custom configuration file path |
-
-## Configuration
-
-Configuration files are located in the `config/` directory:
-
-- `default.toml` - DNS providers, SSL settings, timeouts
-- `theme.toml` - Icons, colors (Tokyo Night Storm palette), box characters
-- `messages.toml` - User-facing text templates
-
-## Pager Keyboard Shortcuts
+The keys that work on a screen are listed along its bottom. These work everywhere:
 
 | Key | Action |
 |-----|--------|
-| `↑` / `k` | Scroll up |
-| `↓` / `j` / `Enter` | Scroll down |
-| `Space` / `PageDown` | Page down |
-| `b` / `PageUp` | Page up |
-| `g` / `Home` | Go to start |
-| `G` / `End` | Go to end |
-| `s` | Save report (opens file explorer prompt with tab-completion) |
-| `n` | New check (clears screen, returns to menu or re-launches) |
-| `q` / `Esc` | Quit pager |
+| `:` or `Ctrl+P` | Find a command, or type a host to check it |
+| `?` | Every key on this screen |
+| `Tab`, `Shift+Tab` | Next and previous section |
+| `/` | Check another host |
+| `q` or `Ctrl+C` | Quit |
 
-## Reports
+On a result:
 
-SSL-Toolkit generates self-contained HTML reports that include:
+| Key | Action |
+|-----|--------|
+| `←` `→` or `1` to `9` | Change tab |
+| `Space` | Try a fix, or try dropping a cipher |
+| `a` | Tick or untick every fix |
+| `s` | Settings for the next server software |
+| `y` | Copy the settings |
+| `Enter` | Go to the cause of a problem |
+| `e` | Export |
+| `r` | Check again |
+| `w` | Watch, or stop watching |
+| `=` | Compare with another host |
+| `d` | Troubleshoot its DNS |
 
-- Certificate status and validity period
-- Connection details (protocol, cipher suite)
-- Certificate chain visualization
-- Subject Alternative Names (SANs)
-- Downloadable PEM certificate
-- iCal expiry reminder
+It uses full colour where the terminal has it, and has simpler versions for 256 and 16 colours. Set `NO_COLOR=1` for none.
 
-## Architecture
-
-```
-src/
-├── main.rs              # Entry point, interactive menu loop, CLI dispatch
-├── lib.rs               # Public API exports
-├── runner.rs            # Check orchestration engine
-├── cli/                 # Clap argument definitions (+ SubCommand, CertAction)
-├── cert_ops/            # Certificate file operations
-│   ├── reader.rs        # Format detection & certificate reading (PEM/DER/PKCS#12)
-│   ├── key_match.rs     # Private key parsing & cert/key pair matching
-│   ├── chain_verify.rs  # Certificate chain integrity validation
-│   ├── convert.rs       # Format conversion (PEM↔DER↔PKCS#12)
-│   └── runner.rs        # CLI + interactive runners (pager display)
-├── config/              # Configuration loading (settings, theme, messages)
-├── checks/              # Core diagnostic modules
-│   ├── dns.rs           # Multi-provider DNS resolution
-│   ├── tcp.rs           # Port connectivity tests
-│   ├── ssl.rs           # TLS protocol & cipher checks
-│   ├── certificate.rs   # Certificate parsing
-│   └── whois.rs         # WHOIS lookups
-├── models/              # Data structures
-│   └── cert_comparison.rs # Cross-IP certificate comparison
-├── output/              # CLI output formatting
-│   ├── banner.rs        # ASCII art banner, screen clear, refresh helpers
-│   ├── interactive.rs   # Inquire prompts, Tokyo Night theme, file path autocomplete
-│   ├── results.rs       # Formatted result display
-│   ├── tables.rs        # Table formatting (comfy-table)
-│   ├── grade.rs         # Grade display (A+ through F)
-│   ├── cert_chain.rs    # Certificate chain visualization
-│   ├── json.rs          # JSON output mode
-│   └── pager.rs         # Ratatui scrollable viewer (Tokyo Night themed)
-├── report/              # HTML, iCal, PEM generation
-└── utils/               # Progress indicators, error types
-```
-
-## Dependencies
-
-Key dependencies:
-- `clap` - CLI parsing
-- `tokio` - Async runtime
-- `ratatui` + `crossterm` - Pager view (scrollable results)
-- `inquire` + `console` - Interactive CLI prompts (Tokyo Night themed, file path autocomplete)
-- `comfy-table` - Table formatting
-- `hickory-resolver` - DNS resolution
-- `rustls` - Modern TLS (1.2/1.3)
-- `native-tls` - Legacy protocol detection
-- `x509-parser` - Certificate parsing
-- `whois-rust` - WHOIS lookups
-- `serde_json` - JSON output
-- `minijinja` - HTML templating
-- `icalendar` - Calendar generation
-- `indicatif` - Progress indicators
-- `ansi-to-tui` - ANSI text rendering in pager
-
-## Testing
+## Commands
 
 ```bash
-# Run all tests
-cargo test
+# One server
+ssl-toolkit -d example.com --non-interactive
+ssl-toolkit -d example.com --json
+ssl-toolkit -d example.com --quiet                 # just the grade
+ssl-toolkit -d example.com -i 192.0.2.10 -p 8443   # a chosen address and port
+ssl-toolkit -d mail.example.com -p 587             # STARTTLS, worked out from the port
+ssl-toolkit -d example.com -o report.html          # or .md, .json, .ics, .pem
 
-# Run with verbose output
-cargo test -- --nocapture
+# Several servers
+ssl-toolkit scan example.com example.org
+ssl-toolkit scan --file hosts.txt --expires-within 14d
 
-# Test against specific domains
-cargo run -- -d badssl.com --non-interactive
-cargo run -- -d expired.badssl.com --non-interactive
-cargo run -- -d self-signed.badssl.com --non-interactive
+# Settings that fix what was found
+ssl-toolkit fix example.com --server caddy
+
+# DNS
+ssl-toolkit dns example.com
+ssl-toolkit dns example.com --type MX,TXT --server 9.9.9.9
+ssl-toolkit dns 192.0.2.10                         # reverse lookup
+
+# Over time
+ssl-toolkit compare old.example.com new.example.com
+ssl-toolkit watch add example.com mail.example.com:993
+ssl-toolkit watch check
+ssl-toolkit history example.com
+
+# Certificate files
+ssl-toolkit cert info cert.pem chain.pem
+ssl-toolkit cert verify --cert cert.pem --key key.pem
+ssl-toolkit cert verify --chain chain.pem --hostname example.com
+ssl-toolkit cert convert cert.pem --to der
+ssl-toolkit cert convert --to p12 --cert cert.pem --key key.pem
+ssl-toolkit cert create example.com www.example.com            # key and signing request
+ssl-toolkit cert create localhost --self-signed --days 30
 ```
 
-## License
+`ssl-toolkit help <command>` lists every option.
 
-MIT License - see LICENSE file for details.
+### Options for every check
+
+| Option | Description |
+|--------|-------------|
+| `--json` | Print JSON |
+| `--non-interactive` | Print instead of opening the full-screen interface |
+| `-o`, `--output <FILE>` | Save the result. The extension picks the format |
+| `--force` | Replace files that already exist |
+| `-v`, `--verbose` | Show details |
+| `--timeout <SECONDS>` | How long to wait for a connection (default 10) |
+| `--starttls <PROTOCOL>` | `smtp`, `imap`, `pop3`, `ftp`, `ldap` or `postgres` |
+| `--ca-file <FILE>` | Also trust these CA certificates |
+| `--skip-whois` | Do not look up the domain's registration |
+| `--no-history` | Do not keep the result |
+| `--fail-under <GRADE>` | Exit with 2 below this grade, and ignore warnings |
+| `--expires-within <TIME>` | Exit with 2 if a certificate ends within this time, such as `14d`, and ignore warnings |
+| `--config <FILE>` | Use this settings file |
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Nothing to fix |
+| `1` | Something could be better |
+| `2` | Something is broken, a limit you set was crossed, or the check could not finish |
+
+## What is kept, and where
+
+Results and the watchlist stay on your computer, in the usual folder for application data: `~/Library/Application Support/ssl-toolkit` on macOS, `~/.local/share/ssl-toolkit` on Linux and `%APPDATA%\ssl-toolkit` on Windows. Set `SSL_TOOLKIT_HOME` to use another folder. `ssl-toolkit history --clear` deletes the results.
+
+## More
+
+- [How grades work, and what is checked](docs/checks.md)
+- [Settings](docs/configuration.md)
+- [How the code is laid out](docs/architecture.md)
+- [Images for sharing](assets/media/README.md)
 
 ## Contributing
 
-Contributions are welcome! Please feel free to submit a Pull Request.
+Issues and pull requests are welcome. Before you open one, run `cargo fmt`, `cargo clippy --all-targets` and `cargo test`.
+
+## License
+
+[MIT](LICENSE)

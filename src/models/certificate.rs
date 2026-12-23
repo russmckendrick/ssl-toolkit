@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::fmt;
+use std::net::IpAddr;
 
 /// Certificate revocation status
 #[derive(Debug, Clone, Serialize)]
@@ -55,10 +56,10 @@ pub enum RevocationCheckMethod {
 impl fmt::Display for RevocationCheckMethod {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RevocationCheckMethod::OcspStapled => write!(f, "OCSP Stapling"),
-            RevocationCheckMethod::OcspDirect => write!(f, "OCSP Direct"),
-            RevocationCheckMethod::Crl => write!(f, "CRL"),
-            RevocationCheckMethod::None => write!(f, "None"),
+            RevocationCheckMethod::OcspStapled => write!(f, "stapled OCSP"),
+            RevocationCheckMethod::OcspDirect => write!(f, "OCSP"),
+            RevocationCheckMethod::Crl => write!(f, "a CRL"),
+            RevocationCheckMethod::None => write!(f, "nothing"),
         }
     }
 }
@@ -117,10 +118,13 @@ pub struct CertificateInfo {
     pub key_usage: Vec<String>,
     /// Extended key usage
     pub extended_key_usage: Vec<String>,
-    /// Raw certificate in DER format
+    /// Raw certificate in DER format. Exports carry PEM instead.
+    #[serde(skip)]
     pub raw_der: Vec<u8>,
     /// OCSP responder URL from AIA extension
     pub ocsp_responder_url: Option<String>,
+    /// Where the issuer's own certificate can be downloaded (AIA)
+    pub issuer_url: Option<String>,
     /// CRL distribution points
     pub crl_distribution_points: Vec<String>,
     /// Revocation check result
@@ -151,34 +155,75 @@ impl CertificateInfo {
         now >= self.not_before && now <= self.not_after
     }
 
-    /// Check if the certificate matches a given hostname
+    /// How long the certificate is valid for in total, in days
+    pub fn lifetime_days(&self) -> i64 {
+        (self.not_after - self.not_before).num_days()
+    }
+
+    /// Days before expiry at which a renewal should already have happened.
+    ///
+    /// A third of the lifetime, which is when ACME clients renew, and never
+    /// more than 30 days. Short-lived certificates get a shorter window.
+    pub fn renewal_window_days(&self) -> i64 {
+        (self.lifetime_days() / 3).clamp(1, 30)
+    }
+
+    /// Whether the certificate is still valid but should have been renewed
+    pub fn renewal_due(&self) -> bool {
+        !self.is_expired() && self.days_until_expiry() < self.renewal_window_days()
+    }
+
+    /// Check if the certificate covers a hostname or IP address.
+    ///
+    /// Follows RFC 9525 and browsers: only subject alternative names count,
+    /// and a wildcard covers exactly one label on the left.
     pub fn matches_hostname(&self, hostname: &str) -> bool {
-        // Check CN
-        if self
-            .subject
-            .to_lowercase()
-            .contains(&hostname.to_lowercase())
-        {
-            return true;
+        let host = hostname.trim().trim_end_matches('.').to_lowercase();
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        if host.is_empty() {
+            return false;
         }
-
-        // Check SANs
-        for san in &self.san {
-            if san.to_lowercase() == hostname.to_lowercase() {
-                return true;
-            }
-
-            // Handle wildcard matching
-            if let Some(wildcard_domain) = san.strip_prefix("*.") {
-                if let Some(host_domain) = hostname.split_once('.') {
-                    if host_domain.1.to_lowercase() == wildcard_domain.to_lowercase() {
-                        return true;
-                    }
-                }
-            }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return self
+                .san
+                .iter()
+                .any(|san| san.parse::<IpAddr>().is_ok_and(|s| s == ip));
         }
+        self.san.iter().any(|san| {
+            let san = san.trim_end_matches('.').to_lowercase();
+            match san.strip_prefix("*.") {
+                Some(parent) => host
+                    .split_once('.')
+                    .is_some_and(|(label, rest)| !label.is_empty() && rest == parent),
+                None => san == host,
+            }
+        })
+    }
 
-        false
+    /// The common name of the subject, or the whole subject if it has none
+    pub fn subject_cn(&self) -> String {
+        name_part(&self.subject, "CN")
+            .or_else(|| self.san.first().cloned())
+            .unwrap_or_else(|| self.subject.clone())
+    }
+
+    /// The common name of the issuer, or the whole issuer if it has none
+    pub fn issuer_cn(&self) -> String {
+        name_part(&self.issuer, "CN").unwrap_or_else(|| self.issuer.clone())
+    }
+
+    /// The organisation that issued the certificate, falling back to its name
+    pub fn issuer_org(&self) -> String {
+        name_part(&self.issuer, "O").unwrap_or_else(|| self.issuer_cn())
+    }
+
+    /// Key type and size, such as "RSA 2048" or "ECDSA P-256"
+    pub fn key_label(&self) -> String {
+        if self.public_key_algorithm == "RSA" {
+            format!("RSA {}", self.public_key_size)
+        } else {
+            self.public_key_algorithm.clone()
+        }
     }
 
     /// Get the PEM encoded certificate
@@ -192,6 +237,44 @@ impl CertificateInfo {
         pem.push_str("-----END CERTIFICATE-----\n");
         pem
     }
+}
+
+/// Read one attribute, such as CN or O, from a distinguished name.
+///
+/// Values can hold commas ("O=DigiCert, Inc."), so a comma only ends a value
+/// when the next attribute follows it.
+pub fn name_part(dn: &str, key: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut current: Option<(String, String)> = None;
+    for piece in dn.split(',') {
+        let trimmed = piece.trim_start();
+        let attribute = trimmed.split_once('=').filter(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+        });
+        match (attribute, &mut current) {
+            (Some((k, v)), _) => {
+                if let Some((k, v)) = current.take()
+                    && k == key
+                {
+                    found = found.or(Some(v));
+                }
+                current = Some((k.to_string(), v.to_string()));
+            }
+            (None, Some((_, v))) => {
+                v.push(',');
+                v.push_str(piece);
+            }
+            (None, None) => {}
+        }
+    }
+    if let Some((k, v)) = current
+        && k == key
+    {
+        found = found.or(Some(v));
+    }
+    found
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Summary of a certificate for display
@@ -227,6 +310,16 @@ impl std::fmt::Display for CertificateType {
             CertificateType::Leaf => write!(f, "Server Certificate"),
             CertificateType::Intermediate => write!(f, "Intermediate CA"),
             CertificateType::Root => write!(f, "Root CA"),
+        }
+    }
+}
+
+impl CertificateType {
+    pub fn label(self) -> &'static str {
+        match self {
+            CertificateType::Leaf => "Certificate",
+            CertificateType::Intermediate => "Intermediate",
+            CertificateType::Root => "Root",
         }
     }
 }

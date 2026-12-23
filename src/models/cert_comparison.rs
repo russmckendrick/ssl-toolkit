@@ -2,6 +2,7 @@
 //!
 //! Used to compare certificates returned from different IP addresses.
 
+use super::CertificateInfo;
 use serde::Serialize;
 use std::net::IpAddr;
 
@@ -103,107 +104,49 @@ impl CertComparison {
         Self::default()
     }
 
-    /// Set the reference IP and its certificate info
-    pub fn set_reference(
-        &mut self,
-        ip: IpAddr,
-        thumbprint: String,
-        subject: String,
-        issuer: String,
-        days_until_expiry: i64,
-        serial: String,
-    ) {
+    /// Set the address everything else is compared with
+    pub fn set_reference(&mut self, ip: IpAddr, cert: &CertificateInfo) {
         self.reference_ip = Some(ip);
+        self.entries.push(entry(ip, cert));
+    }
+
+    /// Add the certificate from another address
+    pub fn compare(&mut self, ip: IpAddr, cert: &CertificateInfo) {
+        let mut new = entry(ip, cert);
+        if let Some(first) = self.entries.first() {
+            let mut differ = |change: CertDifference, same: bool| {
+                if !same {
+                    new.differences.push(change);
+                }
+            };
+            let pair = |a: &String, b: &String| (a.clone(), b.clone());
+            let (expected, actual) = pair(&first.thumbprint, &cert.thumbprint);
+            let same = expected == actual;
+            differ(CertDifference::Thumbprint { expected, actual }, same);
+            let (expected, actual) = pair(&first.subject, &cert.subject);
+            let same = expected == actual;
+            differ(CertDifference::Subject { expected, actual }, same);
+            let (expected, actual) = pair(&first.issuer, &cert.issuer);
+            let same = expected == actual;
+            differ(CertDifference::Issuer { expected, actual }, same);
+            let (expected, actual) = (first.days_until_expiry, cert.days_until_expiry());
+            differ(
+                CertDifference::Expiry { expected, actual },
+                expected == actual,
+            );
+            let (expected, actual) = pair(&first.serial, &cert.serial);
+            let same = expected == actual;
+            differ(CertDifference::Serial { expected, actual }, same);
+        }
+        new.is_different = !new.differences.is_empty();
+        self.has_differences |= new.is_different;
+        self.entries.push(new);
+    }
+
+    /// Note an address whose certificate could not be read
+    pub fn add_error(&mut self, ip: IpAddr, error: String) {
+        self.has_differences = true;
         self.entries.push(CertComparisonEntry {
-            ip,
-            thumbprint,
-            subject,
-            issuer,
-            days_until_expiry,
-            serial,
-            is_different: false,
-            differences: vec![],
-            error: None,
-        });
-    }
-
-    /// Add a comparison entry for another IP
-    pub fn add_entry(&mut self, entry: CertComparisonEntry) {
-        if entry.is_different {
-            self.has_differences = true;
-        }
-        self.entries.push(entry);
-    }
-
-    /// Compare a certificate against the reference
-    pub fn compare_with_reference(
-        &self,
-        ip: IpAddr,
-        thumbprint: &str,
-        subject: &str,
-        issuer: &str,
-        days_until_expiry: i64,
-        serial: &str,
-    ) -> CertComparisonEntry {
-        let reference = self.entries.first();
-
-        let mut differences = Vec::new();
-        let mut is_different = false;
-
-        if let Some(ref_entry) = reference {
-            if ref_entry.thumbprint != thumbprint {
-                differences.push(CertDifference::Thumbprint {
-                    expected: ref_entry.thumbprint.clone(),
-                    actual: thumbprint.to_string(),
-                });
-                is_different = true;
-            }
-            if ref_entry.subject != subject {
-                differences.push(CertDifference::Subject {
-                    expected: ref_entry.subject.clone(),
-                    actual: subject.to_string(),
-                });
-                is_different = true;
-            }
-            if ref_entry.issuer != issuer {
-                differences.push(CertDifference::Issuer {
-                    expected: ref_entry.issuer.clone(),
-                    actual: issuer.to_string(),
-                });
-                is_different = true;
-            }
-            if ref_entry.days_until_expiry != days_until_expiry {
-                differences.push(CertDifference::Expiry {
-                    expected: ref_entry.days_until_expiry,
-                    actual: days_until_expiry,
-                });
-                is_different = true;
-            }
-            if ref_entry.serial != serial {
-                differences.push(CertDifference::Serial {
-                    expected: ref_entry.serial.clone(),
-                    actual: serial.to_string(),
-                });
-                is_different = true;
-            }
-        }
-
-        CertComparisonEntry {
-            ip,
-            thumbprint: thumbprint.to_string(),
-            subject: subject.to_string(),
-            issuer: issuer.to_string(),
-            days_until_expiry,
-            serial: serial.to_string(),
-            is_different,
-            differences,
-            error: None,
-        }
-    }
-
-    /// Create an error entry for an IP that failed
-    pub fn error_entry(ip: IpAddr, error: String) -> CertComparisonEntry {
-        CertComparisonEntry {
             ip,
             thumbprint: String::new(),
             subject: String::new(),
@@ -213,7 +156,7 @@ impl CertComparison {
             is_different: true,
             differences: vec![],
             error: Some(error),
-        }
+        });
     }
 
     /// Generate summary message
@@ -239,5 +182,19 @@ impl CertComparison {
                 different, total
             );
         }
+    }
+}
+
+fn entry(ip: IpAddr, cert: &CertificateInfo) -> CertComparisonEntry {
+    CertComparisonEntry {
+        ip,
+        thumbprint: cert.thumbprint.clone(),
+        subject: cert.subject.clone(),
+        issuer: cert.issuer.clone(),
+        days_until_expiry: cert.days_until_expiry(),
+        serial: cert.serial.clone(),
+        is_different: false,
+        differences: vec![],
+        error: None,
     }
 }

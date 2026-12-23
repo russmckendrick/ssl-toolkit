@@ -1,58 +1,47 @@
+use clap::Parser;
 use ssl_toolkit::cli::Cli;
 
-#[test]
-fn test_normalized_domain() {
-    let cli = Cli {
-        domain: Some("https://Example.COM/".to_string()),
-        ip: None,
-        port: None,
-        json: false,
-        quiet: false,
-        non_interactive: false,
-        output: None,
-        verbose: false,
-        skip_whois: false,
-        timeout: 10,
-        config: None,
-        command: None,
-    };
-    assert_eq!(cli.normalized_domain(), Some("example.com".to_string()));
+fn parse(args: &str) -> Result<Cli, clap::Error> {
+    Cli::try_parse_from(args.split_whitespace())
 }
 
 #[test]
-fn test_is_interactive_with_json() {
-    let cli = Cli {
-        domain: None,
-        ip: None,
-        port: None,
-        json: true,
-        quiet: false,
-        non_interactive: false,
-        output: None,
-        verbose: false,
-        skip_whois: false,
-        timeout: 10,
-        config: None,
-        command: None,
-    };
-    assert!(!cli.is_interactive());
+fn results_are_printed_when_asked_for() {
+    for flag in ["--json", "--quiet", "--non-interactive", "-o report.html"] {
+        let cli = parse(&format!("ssl-toolkit -d example.com {flag}")).unwrap();
+        assert!(!cli.is_interactive(), "{flag}");
+    }
 }
 
 #[test]
-fn test_is_interactive_with_quiet() {
-    let cli = Cli {
-        domain: None,
-        ip: None,
-        port: None,
-        json: false,
-        quiet: true,
-        non_interactive: false,
-        output: None,
-        verbose: false,
-        skip_whois: false,
-        timeout: 10,
-        config: None,
-        command: None,
-    };
-    assert!(!cli.is_interactive());
+fn flags_from_the_first_version_still_work() {
+    let all = "ssl-toolkit -d https://Example.COM/ -i 192.0.2.1 -p 8443 --json -q \
+               --non-interactive -o r.html -v --skip-whois --timeout 5 --config c.toml";
+    let cli = parse(all).unwrap();
+    assert_eq!(cli.domain.as_deref(), Some("https://Example.COM/"));
+    assert_eq!((cli.port, cli.common.timeout), (Some(8443), Some(5)));
+    for command in [
+        "cert info a.pem b.pem --json",
+        "cert verify --cert c.pem --key k.pem",
+        "cert verify --chain chain.pem --hostname example.com",
+        "cert convert c.pem --to der -o c.der",
+        "cert convert --to p12 --cert c.pem --key k.pem",
+        "cert convert b.p12 --to pem --password pass",
+    ] {
+        assert!(
+            parse(&format!("ssl-toolkit {command}")).is_ok(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn mistakes_are_caught_before_anything_runs() {
+    for bad in [
+        "dns example.com -t NOPE",
+        "scan a.example --fail-under Z",
+        "cert convert x --to zip",
+    ] {
+        assert!(parse(&format!("ssl-toolkit {bad}")).is_err(), "{bad}");
+    }
 }

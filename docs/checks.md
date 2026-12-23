@@ -1,313 +1,62 @@
-# Check Modules
+# Checks and grades
 
-SSL-Toolkit performs several checks in sequence. Each check module is self-contained and follows consistent patterns.
+A check runs these steps, side by side where one does not need another. The code that runs them is in `src/runner.rs`.
 
-## DNS Resolution (`checks/dns.rs`)
+| Step | Code | What it finds |
+|------|------|---------------|
+| Look up the name | `checks/dns.rs` | Addresses from every resolver in the settings |
+| Connect | `checks/tcp.rs` | Whether the port is open, and how fast |
+| Shake hands | `tls/handshake.rs` | What a modern client gets, the certificates, and whether the server holds the key |
+| Try every version and cipher | `tls/scan.rs` | Everything the server accepts, its preference, groups, DH size, renegotiation and compression |
+| Check for revocation | `checks/ocsp.rs` | Stapled OCSP first, then OCSP, then the CRL. Signatures and dates are checked |
+| Read HTTP headers | `checks/http.rs` | HSTS, the redirect from port 80, security headers, HTTP/2 and HTTP/3 |
+| Check CAA, DNSSEC and DANE | `dns/security.rs` | Whether DNS limits who can issue certificates, is signed, and matches the certificate |
+| Look up the registration | `checks/whois.rs` | Registrar, dates, name servers and status |
 
-Resolves domain names using multiple DNS providers for comparison.
+A step that is only extra information, such as WHOIS, never stops the others.
 
-### Providers
+## How versions and ciphers are found
 
-| Provider | Servers | Purpose |
-|----------|---------|---------|
-| System | System default | Local/ISP resolver |
-| Google | 8.8.8.8, 8.8.4.4 | Public DNS |
-| Cloudflare | 1.1.1.1, 1.0.0.1 | Fast public DNS |
-| OpenDNS | 208.67.222.222, 208.67.220.220 | Security-focused DNS |
+Current TLS libraries refuse to speak old versions, so `tls/wire.rs` writes the first message of a handshake by hand. The scan offers every cipher for a version, notes the one the server picks, and offers the rest again until it refuses. A lost connection is tried again, and is not taken for a refusal. If the server stops answering for good, the result says that the list may be short.
 
-### Usage
+STARTTLS ports are recognised by number: 25, 587 and 2525 (SMTP), 143 (IMAP), 110 (POP3), 21 (FTP), 389 (LDAP) and 5432 (PostgreSQL). `--starttls` covers the rest.
 
-```rust
-let dns_checker = DnsChecker::new(providers);
-let results = dns_checker.resolve_all("example.com").await;
+## Grades
 
-for result in results {
-    if result.is_success() {
-        println!("{}: {:?} ({:.2}ms)",
-            result.provider,
-            result.addresses,
-            result.query_time.as_secs_f64() * 1000.0
-        );
-    }
-}
-```
+Four categories score from 0 to 100, and are weighed:
 
-### Result Structure
+| Category | Weight | Loses points for |
+|----------|--------|------------------|
+| Protocols | 30% | SSLv3 (40), TLS 1.0 (15), TLS 1.1 (15), no TLS 1.3 (15) |
+| Certificate | 30% | A missing intermediate (40), a weak key (60), renewal being due (15). Anything that makes browsers refuse it scores 0 |
+| Ciphers | 25% | Broken ciphers (50), weak ones (15), compression (30) |
+| Key exchange | 15% | RSA key exchange (15), no forward secrecy at all (25), DH under 2048 bits (30), unsafe renegotiation (20) |
 
-```rust
-pub struct DnsResult {
-    pub provider: String,
-    pub addresses: Vec<IpAddr>,
-    pub query_time: Duration,
-    pub error: Option<String>,
-}
-```
+Web servers also lose up to 5 points for a missing or short HSTS policy and for not redirecting HTTP.
 
-## TCP Connectivity (`checks/tcp.rs`)
+Some problems cap the total, however good the rest is:
 
-Tests TCP connection to a given IP and port.
+| Problem | Highest score |
+|---------|---------------|
+| Expired, not yet valid, revoked, untrusted, for another host, signed with a broken hash, or key not proven | 40 |
+| Ciphers without real encryption or identity, or DH under 1024 bits | 40 |
+| No secure TLS version | 59 |
+| SSLv3, a broken cipher, compression or a weak key | 76 |
+| TLS 1.0 or 1.1, a missing intermediate, no forward secrecy at all, or DH under 2048 bits | 86 |
 
-### Usage
+| Grade | From | Grade | From | Grade | From |
+|-------|------|-------|------|-------|------|
+| A+ | 98 | B+ | 87 | C+ | 77 |
+| A | 93 | B | 83 | C | 73 |
+| A- | 90 | B- | 80 | C- | 70 |
+| D | 60 | F | 0 | | |
 
-```rust
-let tcp_checker = TcpChecker::new(Duration::from_secs(10));
-match tcp_checker.check(ip, port).await {
-    Ok(duration) => println!("Connected in {:.2}ms", duration.as_secs_f64() * 1000.0),
-    Err(e) => println!("Connection failed: {}", e),
-}
-```
+The grade is a pure function of what was found (`assess/mod.rs`). The fix simulator changes the findings and runs the same function, so what it promises is what the next check will say.
 
-### Error Types
+A CAA record and post-quantum key exchange are advice, and cost nothing.
 
-- `ConnectionRefused` - Port is closed
-- `ConnectionFailed` - Connection failed (general)
-- `Timeout` - Connection timed out
-- `HostUnreachable` - Host not reachable
-- `NetworkUnreachable` - Network not reachable
+## DNS troubleshooting
 
-## SSL/TLS Analysis (`checks/ssl.rs`)
+`ssl-toolkit dns` and the DNS screen use `dns/report.rs`. It looks up the usual records, asks every resolver, finds the zone, and asks each of its name servers directly. It then reports what does not fit: names that do not exist, resolvers with other answers, name servers that fail or hold another version of the zone, a single name server, and a CNAME that hides the zone's other records.
 
-Performs SSL/TLS handshake and analyzes protocol support.
-
-### Protocol Detection
-
-Uses two TLS libraries:
-- **rustls**: Modern TLS 1.2 and TLS 1.3
-- **native-tls**: Legacy protocol detection (TLS 1.0, 1.1)
-
-### Usage
-
-```rust
-let ssl_checker = SslChecker::new(settings.ssl.clone());
-match ssl_checker.check("example.com", ip, 443).await {
-    Ok(info) => {
-        println!("Protocol: {}", info.protocol);
-        println!("Cipher: {}", info.cipher_suite);
-        println!("Certificates: {}", info.certificate_chain.len());
-    }
-    Err(e) => println!("SSL check failed: {}", e),
-}
-```
-
-### Result Structure
-
-```rust
-pub struct SslInfo {
-    pub ip: IpAddr,
-    pub port: u16,
-    pub protocol: TlsProtocol,
-    pub cipher_suite: String,
-    pub supported_protocols: Vec<ProtocolSupport>,
-    pub cipher_suites: Vec<CipherSuite>,
-    pub certificate_chain: Vec<Vec<u8>>,  // DER encoded
-    pub secure_renegotiation: bool,
-    pub ocsp_stapling: bool,
-    pub trust_verified: bool,
-}
-
-pub enum TlsProtocol {
-    Ssl30,
-    Tls10,
-    Tls11,
-    Tls12,
-    Tls13,
-}
-```
-
-### Security Evaluation
-
-- **Secure protocols**: TLS 1.2, TLS 1.3
-- **Deprecated protocols**: TLS 1.0, TLS 1.1, SSLv3
-- **Weak ciphers**: NULL, EXPORT, DES, RC4, MD5
-
-## Certificate Analysis (`checks/certificate.rs`)
-
-Parses and validates X.509 certificates.
-
-### Usage
-
-```rust
-let cert_checker = CertificateChecker::new();
-match cert_checker.analyze(&ssl_info.certificate_chain) {
-    Ok(cert_info) => {
-        println!("Subject: {}", cert_info.subject);
-        println!("Issuer: {}", cert_info.issuer);
-        println!("Valid until: {}", cert_info.not_after);
-        println!("Days until expiry: {}", cert_info.days_until_expiry());
-    }
-    Err(e) => println!("Certificate analysis failed: {}", e),
-}
-```
-
-### Result Structure
-
-```rust
-pub struct CertificateInfo {
-    pub subject: String,
-    pub issuer: String,
-    pub serial: String,
-    pub thumbprint: String,  // SHA-256
-    pub not_before: DateTime<Utc>,
-    pub not_after: DateTime<Utc>,
-    pub san: Vec<String>,  // Subject Alternative Names
-    pub public_key_algorithm: String,
-    pub public_key_size: u32,
-    pub signature_algorithm: String,
-    pub is_self_signed: bool,
-    pub is_ca: bool,
-    pub version: u32,
-    pub key_usage: Vec<String>,
-    pub extended_key_usage: Vec<String>,
-    pub raw_der: Vec<u8>,
-}
-```
-
-### Validation Checks
-
-- Certificate validity (not expired, not before valid date)
-- Hostname matching (CN and SANs)
-- Chain validation
-- Self-signed detection
-- Key strength evaluation
-
-### Chain Parsing
-
-```rust
-let chain = cert_checker.parse_chain(&ssl_info.certificate_chain)?;
-for cert in chain {
-    println!("{}: {} -> {}",
-        cert.cert_type,  // Leaf, Intermediate, Root
-        cert.subject_cn,
-        cert.issuer_cn
-    );
-}
-```
-
-## WHOIS Lookup (`checks/whois.rs`)
-
-Retrieves domain registration information using the `whois-rust` crate with an embedded `servers.json` database from the node-whois project for comprehensive TLD coverage.
-
-### Usage
-
-```rust
-let whois_checker = WhoisChecker::default();
-match whois_checker.lookup("example.com").await {
-    Ok(info) => {
-        if let Some(registrar) = info.registrar {
-            println!("Registrar: {}", registrar);
-        }
-        if let Some(expires) = info.expires {
-            println!("Expires: {}", expires);
-        }
-    }
-    Err(e) => println!("WHOIS lookup failed: {}", e),
-}
-```
-
-### Result Structure
-
-```rust
-pub struct WhoisInfo {
-    pub registrar: Option<String>,
-    pub created: Option<String>,
-    pub expires: Option<String>,
-    pub updated: Option<String>,
-    pub nameservers: Vec<String>,
-    pub status: Vec<String>,
-    pub raw: String,
-}
-```
-
-### Features
-
-- Comprehensive TLD coverage via embedded node-whois `servers.json`
-- Retry with exponential backoff
-- Robust parsing for various WHOIS formats (including Nominet `.uk` indented blocks)
-- Runs synchronous lookups in `spawn_blocking` to avoid blocking the async runtime
-
-## Check Status
-
-All checks return results that can be converted to a status:
-
-```rust
-pub enum CheckStatus {
-    Pass,     // Check successful, no issues
-    Warning,  // Check successful, but with concerns
-    Fail,     // Check failed or critical issue
-}
-```
-
-### Status Determination
-
-| Check | Pass | Warning | Fail |
-|-------|------|---------|------|
-| DNS | Resolved to IP | Multiple IPs | No resolution |
-| TCP | Connected | - | Connection failed |
-| SSL | Modern protocol | Legacy supported | Handshake failed |
-| Cert | Valid > 30 days | Valid < 30 days | Expired |
-| WHOIS | Data retrieved | No registrar/dates/NS | Lookup failed |
-
-## Running All Checks
-
-The check orchestration is handled by `runner.rs`, which provides an event-driven engine that any frontend can use.
-
-### Runner Configuration
-
-```rust
-pub struct RunConfig {
-    pub domain: String,
-    pub target_ips: Vec<IpAddr>,
-    pub port: u16,
-    pub settings: Settings,
-    pub skip_whois: bool,
-}
-```
-
-### Running Checks
-
-```rust
-use crate::runner::{run_checks, resolve_dns, RunConfig, RunResult, CheckEvent};
-
-// 1. Resolve DNS
-let dns_results = resolve_dns(&domain, &settings, &|event| {
-    // Handle DNS events (DnsStarted, DnsComplete)
-}).await?;
-
-// 2. Run all checks (TCP, SSL, Certificate, WHOIS, Comparison)
-let config = RunConfig {
-    domain,
-    target_ips: selected_ips,
-    port: 443,
-    settings,
-    skip_whois: false,
-};
-
-let result: RunResult = run_checks(config, dns_results, &|event| {
-    match event {
-        CheckEvent::TcpStarted { ip } => { /* ... */ },
-        CheckEvent::SslComplete { ip } => { /* ... */ },
-        CheckEvent::CertComplete { days } => { /* ... */ },
-        CheckEvent::ComparisonStarted { current, total, ip } => { /* ... */ },
-        CheckEvent::WhoisComplete => { /* ... */ },
-        CheckEvent::Error(msg) => { /* ... */ },
-        _ => {}
-    }
-}).await?;
-
-// 3. Access results
-let report = result.report;          // ReportCard with grade
-let cert_info = result.cert_info;    // Certificate details
-let comparison = result.cert_comparison; // Cross-IP comparison
-```
-
-### Run Result
-
-```rust
-pub struct RunResult {
-    pub report: ReportCard,
-    pub ssl_info: Option<SslInfo>,
-    pub cert_info: Option<CertificateInfo>,
-    pub cert_comparison: CertComparison,
-    pub dns_results: Vec<DnsResult>,
-}
-```
+One bad answer proves little, so timeouts and SERVFAIL are asked again before they count.

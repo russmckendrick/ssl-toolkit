@@ -1,9 +1,7 @@
-//! Command-line interface module
-//!
-//! This module handles CLI argument parsing using Clap.
+//! The command line: arguments, commands and printed output
 
 pub mod args;
+pub mod commands;
+pub mod print;
 
-pub use args::{
-    CertAction, CertConvertArgs, CertFormat, CertInfoArgs, CertVerifyArgs, Cli, SubCommand,
-};
+pub use args::Cli;

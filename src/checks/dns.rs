@@ -1,18 +1,12 @@
-//! DNS resolution checker
-//!
-//! Performs DNS lookups using multiple providers for comparison.
+//! Resolve a name with several providers side by side
 
 use crate::config::settings::DnsProvider;
+use crate::dns::client::{Client, Failure};
 use crate::models::DnsResult;
-use hickory_proto::xfer::Protocol;
-use hickory_resolver::config::{NameServerConfig, ResolverConfig};
-use hickory_resolver::name_server::TokioConnectionProvider;
-use hickory_resolver::Resolver;
-use std::net::{IpAddr, SocketAddr};
+use hickory_resolver::proto::rr::RecordType;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
-
-/// Type alias for the Tokio async resolver
-type TokioResolver = Resolver<TokioConnectionProvider>;
+use tokio::task::JoinSet;
 
 /// DNS checker that resolves domains using multiple providers
 pub struct DnsChecker {
@@ -35,78 +29,55 @@ impl DnsChecker {
         self
     }
 
-    /// Resolve a domain using all configured providers
+    /// Ask every provider at once. Results keep the providers' order.
     pub async fn resolve_all(&self, domain: &str) -> Vec<DnsResult> {
-        let mut results = Vec::new();
-
-        for provider in &self.providers {
-            let result = self.resolve_with_provider(domain, provider).await;
-            results.push(result);
+        let mut tasks = JoinSet::new();
+        for (i, provider) in self.providers.iter().cloned().enumerate() {
+            let (domain, timeout) = (domain.to_string(), self.timeout);
+            tasks.spawn(async move { (i, resolve(&domain, provider, timeout).await) });
         }
-
-        results
+        let mut results = tasks.join_all().await;
+        results.sort_by_key(|r| r.0);
+        results.into_iter().map(|r| r.1).collect()
     }
+}
 
-    /// Resolve a domain using a specific provider
-    async fn resolve_with_provider(&self, domain: &str, provider: &DnsProvider) -> DnsResult {
-        let start = Instant::now();
-
-        let resolver: TokioResolver = if provider.servers.is_empty() {
-            // Use system resolver
-            match TokioResolver::builder_tokio() {
-                Ok(builder) => builder.build(),
-                Err(e) => {
-                    return DnsResult::failure(
-                        provider.name.clone(),
-                        format!("Failed to create system resolver: {}", e),
-                        start.elapsed(),
-                    );
-                }
-            }
-        } else {
-            // Use custom nameservers
-            let mut config = ResolverConfig::new();
-            for server in &provider.servers {
-                let socket_addr = SocketAddr::new(*server, 53);
-                config.add_name_server(NameServerConfig::new(socket_addr, Protocol::Udp));
-            }
-
-            TokioResolver::builder_with_config(config, TokioConnectionProvider::default()).build()
-        };
-
-        // Perform the lookup
-        match tokio::time::timeout(self.timeout, resolver.lookup_ip(domain)).await {
-            Ok(Ok(lookup)) => {
-                let addresses: Vec<IpAddr> = lookup.iter().collect();
-                DnsResult::success(provider.name.clone(), addresses, start.elapsed())
-            }
-            Ok(Err(e)) => DnsResult::failure(provider.name.clone(), e.to_string(), start.elapsed()),
-            Err(_) => DnsResult::failure(
-                provider.name.clone(),
-                "DNS query timed out".to_string(),
-                start.elapsed(),
-            ),
+async fn resolve(domain: &str, provider: DnsProvider, timeout: Duration) -> DnsResult {
+    let started = Instant::now();
+    let found = if provider.servers.is_empty() {
+        // The operating system's own lookup, which knows about the hosts file,
+        // VPNs and split DNS.
+        match tokio::time::timeout(timeout, tokio::net::lookup_host((domain, 0))).await {
+            Ok(Ok(list)) => Ok(list.map(|a| a.ip()).collect()),
+            Ok(Err(_)) => Err("the name does not resolve".to_string()),
+            Err(_) => Err(Failure::TimedOut.to_string()),
         }
-    }
-
-    /// Resolve using only the system resolver
-    pub async fn resolve_system(&self, domain: &str) -> DnsResult {
-        let system_provider = DnsProvider {
-            name: "System".to_string(),
-            servers: vec![],
-            description: "System resolver".to_string(),
-        };
-        self.resolve_with_provider(domain, &system_provider).await
-    }
-
-    /// Get the first successful IP address from any provider
-    pub async fn resolve_first(&self, domain: &str) -> Option<IpAddr> {
-        for provider in &self.providers {
-            let result = self.resolve_with_provider(domain, provider).await;
-            if let Some(ip) = result.first_address() {
-                return Some(ip);
-            }
+    } else {
+        let client = Client::new(&provider.servers, timeout);
+        let (a, aaaa) = tokio::join!(
+            client.ask(domain, RecordType::A),
+            client.ask(domain, RecordType::AAAA)
+        );
+        match (a, aaaa) {
+            (Err(e), Err(_)) => Err(e.to_string()),
+            (a, aaaa) => Ok([a, aaaa]
+                .into_iter()
+                .flatten()
+                .flat_map(|r| r.addresses())
+                .collect::<Vec<IpAddr>>()),
         }
-        None
+    };
+    match found {
+        Ok(mut ips) if !ips.is_empty() => {
+            ips.sort();
+            ips.dedup();
+            DnsResult::success(provider.name, ips, started.elapsed())
+        }
+        Ok(_) => DnsResult::failure(
+            provider.name,
+            "no address records".into(),
+            started.elapsed(),
+        ),
+        Err(e) => DnsResult::failure(provider.name, e, started.elapsed()),
     }
 }

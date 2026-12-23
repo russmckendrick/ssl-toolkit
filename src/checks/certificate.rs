@@ -6,6 +6,7 @@ use crate::models::{CertificateInfo, CertificateSummary, CertificateType};
 use crate::utils::CertificateError;
 use chrono::{DateTime, TimeZone, Utc};
 use sha2::Digest;
+use std::net::IpAddr;
 use x509_parser::prelude::*;
 use x509_parser::public_key::PublicKey;
 
@@ -73,7 +74,7 @@ impl CertificateChecker {
         let (public_key_algorithm, public_key_size) = self.extract_public_key_info(&cert);
 
         // Extract signature algorithm
-        let signature_algorithm = cert.signature_algorithm.algorithm.to_string();
+        let signature_algorithm = signature_name(&cert.signature_algorithm);
 
         // Check if self-signed
         let is_self_signed = cert.subject() == cert.issuer();
@@ -91,7 +92,8 @@ impl CertificateChecker {
         let extended_key_usage = self.extract_extended_key_usage(&cert);
 
         // Extract OCSP responder URL and CRL distribution points
-        let ocsp_responder_url = self.extract_ocsp_responder_url(&cert);
+        let ocsp_responder_url = access_url(&cert, "1.3.6.1.5.5.7.48.1");
+        let issuer_url = access_url(&cert, "1.3.6.1.5.5.7.48.2");
         let crl_distribution_points = self.extract_crl_distribution_points(&cert);
 
         Ok(CertificateInfo {
@@ -112,6 +114,7 @@ impl CertificateChecker {
             extended_key_usage,
             raw_der: der.to_vec(),
             ocsp_responder_url,
+            issuer_url,
             crl_distribution_points,
             revocation: None,
         })
@@ -135,18 +138,14 @@ impl CertificateChecker {
                 CertificateType::Intermediate
             };
 
-            // Extract CN from subject
-            let subject_cn = extract_cn(&info.subject);
-            let issuer_cn = extract_cn(&info.issuer);
-
             summaries.push(CertificateSummary {
                 cert_type,
-                subject_cn,
-                issuer_cn,
+                subject_cn: info.subject_cn(),
+                issuer_cn: info.issuer_cn(),
                 valid_from: info.not_before.format("%Y-%m-%d").to_string(),
                 valid_until: info.not_after.format("%Y-%m-%d").to_string(),
                 days_until_expiry: info.days_until_expiry(),
-                is_valid: info.is_time_valid() && !info.is_self_signed,
+                is_valid: info.is_time_valid(),
             });
         }
 
@@ -161,15 +160,10 @@ impl CertificateChecker {
                 match name {
                     GeneralName::DNSName(dns) => sans.push(dns.to_string()),
                     GeneralName::IPAddress(ip) => {
-                        if ip.len() == 4 {
-                            sans.push(format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
-                        } else if ip.len() == 16 {
-                            // IPv6
-                            let parts: Vec<String> = ip
-                                .chunks(2)
-                                .map(|c| format!("{:02x}{:02x}", c[0], c[1]))
-                                .collect();
-                            sans.push(parts.join(":"));
+                        if let Ok(v4) = <[u8; 4]>::try_from(*ip) {
+                            sans.push(IpAddr::from(v4).to_string());
+                        } else if let Ok(v6) = <[u8; 16]>::try_from(*ip) {
+                            sans.push(IpAddr::from(v6).to_string());
                         }
                     }
                     _ => {}
@@ -180,20 +174,41 @@ impl CertificateChecker {
         sans
     }
 
+    /// Name and size in bits of the public key
     fn extract_public_key_info(&self, cert: &X509Certificate) -> (String, u32) {
         let pk = cert.public_key();
-        let algorithm = pk.algorithm.algorithm.to_string();
-
-        let key_size = match pk.parsed() {
-            Ok(PublicKey::RSA(rsa)) => (rsa.key_size() * 8) as u32,
-            Ok(PublicKey::EC(ec)) => {
-                // EC key size is typically the curve size
-                (ec.key_size() * 8) as u32
-            }
+        let oid = pk.algorithm.algorithm.to_id_string();
+        // `key_size()` is already in bits, and rounds P-521 up to a byte.
+        let size = match pk.parsed() {
+            Ok(PublicKey::RSA(rsa)) => rsa.key_size() as u32,
+            Ok(PublicKey::EC(ec)) => ec.key_size() as u32,
             _ => 0,
         };
-
-        (algorithm, key_size)
+        match oid.as_str() {
+            "1.2.840.113549.1.1.1" => ("RSA".into(), size),
+            "1.2.840.113549.1.1.10" => ("RSA-PSS".into(), size),
+            "1.2.840.10045.2.1" => {
+                let curve = pk
+                    .algorithm
+                    .parameters
+                    .as_ref()
+                    .and_then(|p| p.as_oid().ok())
+                    .map(|o| o.to_id_string());
+                match curve.as_deref() {
+                    Some("1.2.840.10045.3.1.7") => ("ECDSA P-256".into(), 256),
+                    Some("1.3.132.0.34") => ("ECDSA P-384".into(), 384),
+                    Some("1.3.132.0.35") => ("ECDSA P-521".into(), 521),
+                    _ => ("ECDSA".into(), size),
+                }
+            }
+            "1.3.101.112" => ("Ed25519".into(), 256),
+            "1.3.101.113" => ("Ed448".into(), 456),
+            "1.2.840.10040.4.1" => ("DSA".into(), size),
+            "2.16.840.1.101.3.4.3.17" => ("ML-DSA-44".into(), 0),
+            "2.16.840.1.101.3.4.3.18" => ("ML-DSA-65".into(), 0),
+            "2.16.840.1.101.3.4.3.19" => ("ML-DSA-87".into(), 0),
+            _ => (oid, size),
+        }
     }
 
     fn extract_key_usage(&self, cert: &X509Certificate) -> Vec<String> {
@@ -227,44 +242,21 @@ impl CertificateChecker {
         usages
     }
 
-    /// Extract OCSP responder URL from the Authority Information Access extension
-    fn extract_ocsp_responder_url(&self, cert: &X509Certificate) -> Option<String> {
-        for ext in cert.extensions() {
-            if ext.oid == x509_parser::oid_registry::OID_PKIX_AUTHORITY_INFO_ACCESS {
-                if let Ok((_, aia)) =
-                    x509_parser::extensions::AuthorityInfoAccess::from_der(ext.value)
-                {
-                    for desc in aia.accessdescs.iter() {
-                        // OID 1.3.6.1.5.5.7.48.1 = OCSP
-                        if desc.access_method.to_string() == "1.3.6.1.5.5.7.48.1" {
-                            if let GeneralName::URI(uri) = desc.access_location {
-                                return Some(uri.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
     /// Extract CRL distribution points from the certificate
     fn extract_crl_distribution_points(&self, cert: &X509Certificate) -> Vec<String> {
         let mut points = Vec::new();
         for ext in cert.extensions() {
-            if ext.oid == x509_parser::oid_registry::OID_X509_EXT_CRL_DISTRIBUTION_POINTS {
-                if let Ok((_, cdp)) =
+            if ext.oid == x509_parser::oid_registry::OID_X509_EXT_CRL_DISTRIBUTION_POINTS
+                && let Ok((_, cdp)) =
                     x509_parser::extensions::CRLDistributionPoints::from_der(ext.value)
-                {
-                    for dp in cdp.iter() {
-                        if let Some(x509_parser::extensions::DistributionPointName::FullName(
-                            names,
-                        )) = &dp.distribution_point
-                        {
-                            for name in names {
-                                if let GeneralName::URI(uri) = name {
-                                    points.push(uri.to_string());
-                                }
+            {
+                for dp in cdp.iter() {
+                    if let Some(x509_parser::extensions::DistributionPointName::FullName(names)) =
+                        &dp.distribution_point
+                    {
+                        for name in names {
+                            if let GeneralName::URI(uri) = name {
+                                points.push(uri.to_string());
                             }
                         }
                     }
@@ -318,17 +310,45 @@ fn asn1_time_to_datetime(time: ASN1Time) -> Result<DateTime<Utc>, CertificateErr
         })
 }
 
-/// Extract common name from a distinguished name string
-fn extract_cn(dn: &str) -> String {
-    // DN format: "CN=example.com, O=Example Inc, ..."
-    for part in dn.split(',') {
-        let part = part.trim();
-        if let Some(cn) = part.strip_prefix("CN=") {
-            return cn.to_string();
-        }
-    }
-    dn.to_string()
+/// First URL of one kind in the Authority Information Access extension
+fn access_url(cert: &X509Certificate, method: &str) -> Option<String> {
+    cert.extensions().iter().find_map(|ext| {
+        let ParsedExtension::AuthorityInfoAccess(aia) = ext.parsed_extension() else {
+            return None;
+        };
+        aia.accessdescs.iter().find_map(|desc| {
+            if desc.access_method.to_id_string() != method {
+                return None;
+            }
+            match desc.access_location {
+                GeneralName::URI(uri) if uri.starts_with("http") => Some(uri.to_string()),
+                _ => None,
+            }
+        })
+    })
 }
 
-// Tests for certificate checking can be found in tests/integration/
-// In practice, testing requires real certificates from badssl.com
+/// Readable name of a signature algorithm, or its OID if it is not a known one
+pub fn signature_name(alg: &AlgorithmIdentifier) -> String {
+    let oid = alg.algorithm.to_id_string();
+    match oid.as_str() {
+        "1.2.840.113549.1.1.2" => "MD2 with RSA",
+        "1.2.840.113549.1.1.4" => "MD5 with RSA",
+        "1.2.840.113549.1.1.5" | "1.3.14.3.2.29" => "SHA-1 with RSA",
+        "1.2.840.113549.1.1.11" => "SHA-256 with RSA",
+        "1.2.840.113549.1.1.12" => "SHA-384 with RSA",
+        "1.2.840.113549.1.1.13" => "SHA-512 with RSA",
+        "1.2.840.113549.1.1.10" => "RSA-PSS",
+        "1.2.840.10045.4.1" => "SHA-1 with ECDSA",
+        "1.2.840.10045.4.3.2" => "SHA-256 with ECDSA",
+        "1.2.840.10045.4.3.3" => "SHA-384 with ECDSA",
+        "1.2.840.10045.4.3.4" => "SHA-512 with ECDSA",
+        "1.3.101.112" => "Ed25519",
+        "1.3.101.113" => "Ed448",
+        "2.16.840.1.101.3.4.3.17" => "ML-DSA-44",
+        "2.16.840.1.101.3.4.3.18" => "ML-DSA-65",
+        "2.16.840.1.101.3.4.3.19" => "ML-DSA-87",
+        _ => return oid,
+    }
+    .to_string()
+}

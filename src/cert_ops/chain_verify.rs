@@ -1,10 +1,10 @@
-//! Certificate chain validation
-//!
-//! Validates chain integrity: issuer→subject chaining, signature correctness,
-//! and time validity. This does NOT validate trust anchoring (no root store).
+//! Check that the certificates in a file form a working chain
 
+use crate::checks::CertificateChecker;
+use crate::models::{CertificateInfo, CheckStatus, TrustStatus};
+use crate::tls::handshake;
 use crate::utils::CertFileError;
-use chrono::Utc;
+use rustls::RootCertStore;
 use x509_parser::prelude::*;
 
 /// Result of chain validation
@@ -22,185 +22,116 @@ pub struct ChainValidationResult {
 #[derive(Debug)]
 pub struct ChainStep {
     pub description: String,
-    pub passed: bool,
+    /// `Warning` is worth knowing, but does not make the chain invalid
+    pub status: CheckStatus,
     pub details: Option<String>,
 }
 
-/// Validate a certificate chain for integrity
+/// Validate a certificate chain, leaf first.
 ///
-/// Checks:
-/// 1. Each certificate's issuer matches the next certificate's subject
-/// 2. Each certificate's signature is valid (signed by the next cert in chain)
-/// 3. All certificates are within their validity period
-/// 4. Optionally checks hostname against the leaf certificate
-///
-/// Note: This validates chain *integrity*, not trust anchoring.
-/// The chain is not checked against a root certificate store.
+/// Checks that each certificate is in date and signed by the next, that the
+/// leaf covers `hostname`, and whether the chain leads to a trusted root. A
+/// chain from a private CA is still valid, so trust is only reported.
 pub fn verify_chain(
     certs_der: &[Vec<u8>],
     hostname: Option<&str>,
+    roots: &RootCertStore,
 ) -> Result<ChainValidationResult, CertFileError> {
-    if certs_der.is_empty() {
-        return Err(CertFileError::ChainError {
-            message: "Empty certificate chain".to_string(),
-        });
-    }
-
-    let mut steps = Vec::new();
-    let mut all_valid = true;
-    let now = Utc::now();
-
-    // Parse all certificates
-    let parsed: Vec<X509Certificate> = certs_der
-        .iter()
-        .enumerate()
-        .map(|(i, der)| {
+    let unreadable = |i: usize, e: String| CertFileError::ChainError {
+        message: format!("certificate {} cannot be read: {e}", i + 1),
+    };
+    let checker = CertificateChecker::new();
+    let mut infos: Vec<CertificateInfo> = Vec::new();
+    let mut parsed: Vec<X509Certificate> = Vec::new();
+    for (i, der) in certs_der.iter().enumerate() {
+        infos.push(
+            checker
+                .parse_certificate(der)
+                .map_err(|e| unreadable(i, e.to_string()))?,
+        );
+        parsed.push(
             X509Certificate::from_der(der)
-                .map(|(_, cert)| cert)
-                .map_err(|e| CertFileError::ChainError {
-                    message: format!("Failed to parse certificate #{}: {:?}", i, e),
-                })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // Check hostname against leaf certificate
-    if let Some(host) = hostname {
-        let leaf = &parsed[0];
-        let checker = crate::checks::CertificateChecker::new();
-        let leaf_info = checker
-            .parse_certificate(certs_der[0].as_slice())
-            .map_err(|e| CertFileError::ChainError {
-                message: format!("Failed to parse leaf certificate: {}", e),
-            })?;
-
-        let matches = leaf_info.matches_hostname(host);
-        steps.push(ChainStep {
-            description: format!("Hostname '{}' matches leaf certificate", host),
-            passed: matches,
-            details: if matches {
-                None
-            } else {
-                Some(format!(
-                    "Certificate subject: {}, SANs: {:?}",
-                    leaf.subject(),
-                    leaf_info.san
-                ))
-            },
-        });
-        if !matches {
-            all_valid = false;
-        }
+                .map_err(|e| unreadable(i, e.to_string()))?
+                .1,
+        );
     }
-
-    // Check time validity for each certificate
-    for (i, cert) in parsed.iter().enumerate() {
-        let label = if i == 0 {
-            "Leaf".to_string()
-        } else if i == parsed.len() - 1 {
-            "Root/Top".to_string()
-        } else {
-            format!("Intermediate #{}", i)
-        };
-
-        let not_before = cert.validity().not_before.timestamp();
-        let not_after = cert.validity().not_after.timestamp();
-        let now_ts = now.timestamp();
-
-        let time_valid = now_ts >= not_before && now_ts <= not_after;
-        steps.push(ChainStep {
-            description: format!("{} certificate is within validity period", label),
-            passed: time_valid,
-            details: if time_valid {
-                None
-            } else if now_ts < not_before {
-                Some("Certificate is not yet valid".to_string())
-            } else {
-                Some("Certificate has expired".to_string())
-            },
+    let Some(leaf) = infos.first() else {
+        return Err(CertFileError::ChainError {
+            message: "there are no certificates in the chain".to_string(),
         });
-        if !time_valid {
-            all_valid = false;
-        }
-    }
-
-    // Check issuer→subject chaining
-    for i in 0..parsed.len().saturating_sub(1) {
-        let child = &parsed[i];
-        let parent = &parsed[i + 1];
-
-        let issuer_matches = child.issuer() == parent.subject();
-        let child_label = if i == 0 { "Leaf" } else { "Intermediate" };
-
-        steps.push(ChainStep {
-            description: format!(
-                "{} certificate issuer matches next certificate subject",
-                child_label
-            ),
-            passed: issuer_matches,
-            details: if issuer_matches {
-                None
-            } else {
-                Some(format!(
-                    "Issuer: {}, Expected subject: {}",
-                    child.issuer(),
-                    parent.subject()
-                ))
-            },
-        });
-        if !issuer_matches {
-            all_valid = false;
-        }
-
-        // Verify signature
-        let sig_valid = child.verify_signature(Some(parent.public_key())).is_ok();
-        steps.push(ChainStep {
-            description: format!("{} certificate signature is valid", child_label),
-            passed: sig_valid,
-            details: if sig_valid {
-                None
-            } else {
-                Some("Signature verification failed".to_string())
-            },
-        });
-        if !sig_valid {
-            all_valid = false;
-        }
-    }
-
-    // Check if top cert is self-signed (root)
-    if parsed.len() > 1 {
-        let top = parsed.last().unwrap();
-        let is_self_signed = top.subject() == top.issuer();
-        steps.push(ChainStep {
-            description: "Top certificate is self-signed (root)".to_string(),
-            passed: is_self_signed,
-            details: if is_self_signed {
-                None
-            } else {
-                Some("Chain may be incomplete (top cert is not self-signed)".to_string())
-            },
-        });
-        // Not marking as invalid - incomplete chain is a warning, not failure
-    }
-
-    let summary = if all_valid {
-        format!(
-            "Chain validation passed ({} certificate{})",
-            parsed.len(),
-            if parsed.len() == 1 { "" } else { "s" }
-        )
-    } else {
-        let failed = steps.iter().filter(|s| !s.passed).count();
-        format!(
-            "Chain validation failed: {} issue{} found",
-            failed,
-            if failed == 1 { "" } else { "s" }
-        )
     };
 
+    let mut steps = Vec::new();
+    let mut step = |ok: bool, description: String, details: String| {
+        steps.push(ChainStep {
+            description,
+            status: if ok {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Fail
+            },
+            details: (!ok).then_some(details),
+        });
+    };
+    if let Some(host) = hostname {
+        step(
+            leaf.matches_hostname(host),
+            format!("{host} is covered by the certificate"),
+            format!("It covers {}", leaf.san.join(", ")),
+        );
+    }
+    for info in &infos {
+        let when = if info.is_expired() {
+            format!("It expired on {}", info.not_after.format("%-d %B %Y"))
+        } else {
+            format!("It starts on {}", info.not_before.format("%-d %B %Y"))
+        };
+        step(
+            info.is_time_valid(),
+            format!("{} is in date", info.subject_cn()),
+            when,
+        );
+    }
+    for (i, pair) in parsed.windows(2).enumerate() {
+        let (child, parent) = (infos[i].subject_cn(), infos[i + 1].subject_cn());
+        let named = pair[0].issuer() == pair[1].subject();
+        let signed = pair[0].verify_signature(Some(pair[1].public_key())).is_ok();
+        step(
+            named && signed,
+            format!("{child} is signed by {parent}"),
+            if named {
+                "The names match but the signature is wrong".into()
+            } else {
+                format!(
+                    "It was issued by {}. Check the order of the file",
+                    infos[i].issuer_cn()
+                )
+            },
+        );
+    }
+    let failed = steps
+        .iter()
+        .filter(|s| s.status == CheckStatus::Fail)
+        .count();
+    let trust = handshake::judge_trust(certs_der, None, roots);
+    steps.push(ChainStep {
+        description: "Leads to a root trusted by browsers".into(),
+        status: match trust {
+            TrustStatus::Trusted => CheckStatus::Pass,
+            _ => CheckStatus::Warning,
+        },
+        details: (trust != TrustStatus::Trusted)
+            .then(|| format!("{trust}. That is expected for a private CA")),
+    });
+
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     Ok(ChainValidationResult {
-        is_valid: all_valid,
+        is_valid: failed == 0,
+        summary: if failed == 0 {
+            format!("Chain is valid ({})", count(infos.len(), "certificate"))
+        } else {
+            format!("Chain is not valid: {} found", count(failed, "problem"))
+        },
         steps,
-        summary,
     })
 }

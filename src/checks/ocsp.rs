@@ -1,654 +1,683 @@
-//! OCSP revocation checking
+//! Certificate revocation, through stapled OCSP, direct OCSP and CRLs
 //!
-//! Checks certificate revocation status via OCSP stapling and direct OCSP requests.
+//! Every answer is checked before it is believed: it must be signed by the
+//! certificate's issuer (or a signer the issuer appointed), be about this
+//! certificate, and still be current.
 
 use crate::models::{RevocationCheckMethod, RevocationInfo, RevocationStatus};
 use crate::utils::OcspError;
+use chrono::{DateTime, NaiveDateTime, Utc};
 use sha1::{Digest, Sha1};
 use std::time::Duration;
 use x509_parser::prelude::*;
 
-/// Metadata extracted from an OCSP response
-struct OcspResponseMeta {
-    status: RevocationStatus,
-    this_update: Option<String>,
-    next_update: Option<String>,
-}
+/// Largest CRL worth downloading
+const MAX_DOWNLOAD: usize = 32 * 1024 * 1024;
 
-/// OCSP checker for certificate revocation status
 pub struct OcspChecker {
     timeout: Duration,
 }
 
+/// The one line in an OCSP response that is about our certificate
+#[derive(Debug)]
+struct Answer {
+    status: RevocationStatus,
+    this_update: DateTime<Utc>,
+    next_update: Option<DateTime<Utc>>,
+}
+
+impl RevocationInfo {
+    /// A result for when no answer could be had
+    pub fn unknown(
+        method: RevocationCheckMethod,
+        url: Option<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            status: RevocationStatus::Unknown {
+                reason: reason.into(),
+            },
+            method,
+            source_url: url,
+            stapled: false,
+            response_issuer: None,
+            this_update: None,
+            next_update: None,
+            crl_entries: None,
+        }
+    }
+}
+
 impl OcspChecker {
-    /// Create a new OCSP checker with the given timeout
     pub fn new(timeout: Duration) -> Self {
         Self { timeout }
     }
 
-    /// Check revocation using a stapled OCSP response
+    /// Check a response the server stapled to its handshake
     pub fn check_stapled(
         &self,
-        ocsp_response_bytes: &[u8],
-        cert_der: &[u8],
-        issuer_der: &[u8],
+        response: &[u8],
+        cert: &[u8],
+        issuer: &[u8],
     ) -> Result<RevocationInfo, OcspError> {
-        let meta = self.parse_response(ocsp_response_bytes, cert_der, issuer_der)?;
-        Ok(RevocationInfo {
-            status: meta.status,
-            method: RevocationCheckMethod::OcspStapled,
-            source_url: None,
-            stapled: true,
-            response_issuer: None,
-            this_update: meta.this_update,
-            next_update: meta.next_update,
-            crl_entries: None,
-        })
+        let answer = read_response(response, cert, issuer, Utc::now())?;
+        Ok(ocsp_info(answer, RevocationCheckMethod::OcspStapled, None))
     }
 
-    /// Check revocation by making a direct OCSP request to the responder
+    /// Ask the CA's OCSP responder
     pub async fn check_direct(
         &self,
-        cert_der: &[u8],
-        issuer_der: &[u8],
-        responder_url: &str,
+        cert: &[u8],
+        issuer: &[u8],
+        url: &str,
     ) -> Result<RevocationInfo, OcspError> {
-        let request_bytes = self.build_request(cert_der, issuer_der)?;
-
-        let client = reqwest::Client::builder()
-            .timeout(self.timeout)
-            .build()
-            .map_err(|e| OcspError::ResponderUnreachable {
-                message: e.to_string(),
-            })?;
-
-        let response = client
-            .post(responder_url)
+        let request = build_request(cert, issuer)?;
+        let send = crate::checks::http::plain_client(self.timeout)
+            .map_err(unreachable)?
+            .post(url)
             .header("Content-Type", "application/ocsp-request")
-            .body(request_bytes)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    OcspError::Timeout
-                } else {
-                    OcspError::ResponderUnreachable {
-                        message: e.to_string(),
-                    }
-                }
-            })?;
-
-        if !response.status().is_success() {
-            return Err(OcspError::ResponderError {
-                message: format!("HTTP {}", response.status()),
-            });
-        }
-
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| OcspError::ResponseParseError {
-                message: e.to_string(),
-            })?;
-
-        let meta = self.parse_response(&body, cert_der, issuer_der)?;
-        Ok(RevocationInfo {
-            status: meta.status,
-            method: RevocationCheckMethod::OcspDirect,
-            source_url: Some(responder_url.to_string()),
-            stapled: false,
-            response_issuer: None,
-            this_update: meta.this_update,
-            next_update: meta.next_update,
-            crl_entries: None,
-        })
+            .body(request);
+        let body = download(send).await?;
+        let answer = read_response(&body, cert, issuer, Utc::now())?;
+        Ok(ocsp_info(
+            answer,
+            RevocationCheckMethod::OcspDirect,
+            Some(url.to_string()),
+        ))
     }
 
-    /// Check revocation by downloading and checking a CRL
+    /// Download the CA's revocation list and look for the certificate in it
     pub async fn check_crl(
         &self,
-        cert_der: &[u8],
-        crl_url: &str,
+        cert: &[u8],
+        issuer: &[u8],
+        url: &str,
     ) -> Result<RevocationInfo, OcspError> {
-        let (_, cert) =
-            X509Certificate::from_der(cert_der).map_err(|e| OcspError::RequestBuildError {
-                message: format!("Failed to parse certificate: {:?}", e),
-            })?;
+        let get = crate::checks::http::plain_client(self.timeout)
+            .map_err(unreachable)?
+            .get(url);
+        let body = download(get).await?;
+        read_crl(&body, cert, issuer, url, Utc::now())
+    }
 
-        let serial_bytes = cert.serial.to_bytes_be();
-
-        let client = reqwest::Client::builder()
-            .timeout(self.timeout)
-            .build()
-            .map_err(|e| OcspError::ResponderUnreachable {
-                message: e.to_string(),
-            })?;
-
-        let response = client.get(crl_url).send().await.map_err(|e| {
-            if e.is_timeout() {
-                OcspError::Timeout
-            } else {
-                OcspError::ResponderUnreachable {
-                    message: e.to_string(),
-                }
-            }
-        })?;
-
-        if !response.status().is_success() {
-            return Err(OcspError::ResponderError {
-                message: format!("CRL download HTTP {}", response.status()),
-            });
+    /// Fetch the issuer's certificate, for servers that forget to send it
+    pub async fn fetch_issuer(&self, url: &str) -> Result<Vec<u8>, OcspError> {
+        let get = crate::checks::http::plain_client(self.timeout)
+            .map_err(unreachable)?
+            .get(url);
+        let body = download(get).await?;
+        let der = match ::pem::parse(&body) {
+            Ok(p) => p.into_contents(),
+            Err(_) => body,
+        };
+        match X509Certificate::from_der(&der) {
+            Ok(_) => Ok(der),
+            Err(_) => Err(bad("the issuer download is not a certificate")),
         }
+    }
+}
 
-        let crl_bytes = response
-            .bytes()
-            .await
-            .map_err(|e| OcspError::ResponseParseError {
-                message: format!("Failed to read CRL: {}", e),
-            })?;
+fn unreachable(e: impl std::fmt::Display) -> OcspError {
+    OcspError::ResponderUnreachable {
+        message: e.to_string(),
+    }
+}
 
-        // Parse the CRL DER
-        let (_, crl) = x509_parser::revocation_list::CertificateRevocationList::from_der(
-            &crl_bytes,
-        )
-        .map_err(|e| OcspError::ResponseParseError {
-            message: format!("Failed to parse CRL: {:?}", e),
-        })?;
+fn bad(message: impl Into<String>) -> OcspError {
+    OcspError::ResponseParseError {
+        message: message.into(),
+    }
+}
 
-        // Extract CRL metadata
-        let crl_issuer = crl.issuer().to_string();
-        let crl_last_update = crl.last_update().to_datetime().to_string();
-        let crl_next_update = crl.next_update().map(|t| t.to_datetime().to_string());
-        let crl_total_entries = crl.iter_revoked_certificates().count();
-
-        // Check if our certificate's serial is in the revoked list
-        for revoked in crl.iter_revoked_certificates() {
-            let revoked_serial = revoked.raw_serial();
-            if trim_leading_zeros(revoked_serial) == trim_leading_zeros(&serial_bytes) {
-                // Found it - certificate is revoked
-                let revocation_date = Some(revoked.revocation_date.to_datetime().to_string());
-
-                // Extract reason code if present
-                let reason = revoked.reason_code().map(|(_, code)| code.to_string());
-
-                return Ok(RevocationInfo {
-                    status: RevocationStatus::Revoked {
-                        revocation_date,
-                        reason,
-                    },
-                    method: RevocationCheckMethod::Crl,
-                    source_url: Some(crl_url.to_string()),
-                    stapled: false,
-                    response_issuer: Some(crl_issuer),
-                    this_update: Some(crl_last_update),
-                    next_update: crl_next_update,
-                    crl_entries: Some(crl_total_entries),
-                });
-            }
+async fn download(request: reqwest::RequestBuilder) -> Result<Vec<u8>, OcspError> {
+    let failed = |e: reqwest::Error| {
+        if e.is_timeout() {
+            OcspError::Timeout
+        } else {
+            unreachable(e.without_url())
         }
+    };
+    let mut response = request.send().await.map_err(failed)?;
+    if !response.status().is_success() {
+        return Err(OcspError::ResponderError {
+            message: format!("HTTP {}", response.status()),
+        });
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        if body.len() + chunk.len() > MAX_DOWNLOAD {
+            return Err(bad("the download is too large"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
-        // Serial not found in CRL = not revoked
-        Ok(RevocationInfo {
-            status: RevocationStatus::Good,
-            method: RevocationCheckMethod::Crl,
-            source_url: Some(crl_url.to_string()),
-            stapled: false,
-            response_issuer: Some(crl_issuer),
-            this_update: Some(crl_last_update),
-            next_update: crl_next_update,
-            crl_entries: Some(crl_total_entries),
+fn parse<'a>(der: &'a [u8], what: &str) -> Result<X509Certificate<'a>, OcspError> {
+    X509Certificate::from_der(der)
+        .map(|(_, c)| c)
+        .map_err(|_| OcspError::RequestBuildError {
+            message: format!("the {what} certificate cannot be read"),
         })
+}
+
+fn show(t: DateTime<Utc>) -> String {
+    t.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+}
+
+fn ocsp_info(a: Answer, method: RevocationCheckMethod, url: Option<String>) -> RevocationInfo {
+    RevocationInfo {
+        status: a.status,
+        stapled: matches!(method, RevocationCheckMethod::OcspStapled),
+        method,
+        source_url: url,
+        response_issuer: None,
+        this_update: Some(show(a.this_update)),
+        next_update: a.next_update.map(show),
+        crl_entries: None,
     }
+}
 
-    /// Build a DER-encoded OCSP request for the given certificate
-    fn build_request(&self, cert_der: &[u8], issuer_der: &[u8]) -> Result<Vec<u8>, OcspError> {
-        let (_, cert) =
-            X509Certificate::from_der(cert_der).map_err(|e| OcspError::RequestBuildError {
-                message: format!("Failed to parse certificate: {:?}", e),
-            })?;
+/// Whether `issuer` really signed `cert`. The name alone proves nothing, as a
+/// server can send any certificate it likes.
+pub fn signed_by(cert: &[u8], issuer: &[u8]) -> bool {
+    let (Ok((_, cert)), Ok((_, issuer))) = (
+        X509Certificate::from_der(cert),
+        X509Certificate::from_der(issuer),
+    ) else {
+        return false;
+    };
+    cert.issuer() == issuer.subject() && cert.verify_signature(Some(issuer.public_key())).is_ok()
+}
 
-        let (_, issuer) =
-            X509Certificate::from_der(issuer_der).map_err(|e| OcspError::RequestBuildError {
-                message: format!("Failed to parse issuer certificate: {:?}", e),
-            })?;
-
-        // Hash issuer name (DER encoded)
-        let issuer_name_hash = {
-            let mut hasher = Sha1::new();
-            hasher.update(issuer.subject().as_raw());
-            hasher.finalize()
-        };
-
-        // Hash issuer public key (the BIT STRING content, without the tag/length)
-        let issuer_key_hash = {
-            let mut hasher = Sha1::new();
-            hasher.update(&*issuer.public_key().subject_public_key.data);
-            hasher.finalize()
-        };
-
-        // Get serial number bytes
-        let serial_bytes = cert.serial.to_bytes_be();
-
-        // Build the OCSP request manually in DER
-        // OCSPRequest ::= SEQUENCE {
-        //   tbsRequest TBSRequest
-        // }
-        // TBSRequest ::= SEQUENCE {
-        //   version [0] EXPLICIT Version DEFAULT v1,
-        //   requestList SEQUENCE OF Request
-        // }
-        // Request ::= SEQUENCE {
-        //   reqCert CertID
-        // }
-        // CertID ::= SEQUENCE {
-        //   hashAlgorithm AlgorithmIdentifier,  -- SHA-1
-        //   issuerNameHash OCTET STRING,
-        //   issuerKeyHash  OCTET STRING,
-        //   serialNumber   CertificateSerialNumber
-        // }
-
-        // SHA-1 AlgorithmIdentifier: SEQUENCE { OID 1.3.14.3.2.26, NULL }
-        let sha1_alg_id: Vec<u8> = vec![
-            0x30, 0x07, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, // OID
-        ];
-
-        // CertID
-        let mut cert_id_content = Vec::new();
-        cert_id_content.extend_from_slice(&sha1_alg_id);
-        // issuerNameHash OCTET STRING
-        cert_id_content.push(0x04); // OCTET STRING tag
-        cert_id_content.push(issuer_name_hash.len() as u8);
-        cert_id_content.extend_from_slice(&issuer_name_hash);
-        // issuerKeyHash OCTET STRING
-        cert_id_content.push(0x04);
-        cert_id_content.push(issuer_key_hash.len() as u8);
-        cert_id_content.extend_from_slice(&issuer_key_hash);
-        // serialNumber INTEGER
-        cert_id_content.push(0x02); // INTEGER tag
-        der_encode_length(&mut cert_id_content, serial_bytes.len());
-        cert_id_content.extend_from_slice(&serial_bytes);
-
-        // Wrap CertID in SEQUENCE
-        let cert_id = der_wrap_sequence(&cert_id_content);
-
-        // Request ::= SEQUENCE { reqCert CertID }
-        let request = der_wrap_sequence(&cert_id);
-
-        // requestList ::= SEQUENCE OF Request
-        let request_list = der_wrap_sequence(&request);
-
-        // TBSRequest ::= SEQUENCE { requestList }
-        // (version is DEFAULT v1, omit)
-        let tbs_request = der_wrap_sequence(&request_list);
-
-        // OCSPRequest ::= SEQUENCE { tbsRequest }
-        let ocsp_request = der_wrap_sequence(&tbs_request);
-
-        Ok(ocsp_request)
+/// Read both certificates, and refuse an issuer that did not sign the other
+fn pair<'a>(
+    cert: &'a [u8],
+    issuer: &'a [u8],
+) -> Result<(X509Certificate<'a>, X509Certificate<'a>), OcspError> {
+    let both = (parse(cert, "server")?, parse(issuer, "issuer")?);
+    if !signed_by(cert, issuer) {
+        return Err(bad("the issuer's certificate did not sign this one"));
     }
+    Ok(both)
+}
 
-    /// Parse an OCSP response and extract the certificate status with metadata
-    fn parse_response(
-        &self,
-        response_bytes: &[u8],
-        cert_der: &[u8],
-        _issuer_der: &[u8],
-    ) -> Result<OcspResponseMeta, OcspError> {
-        // OCSPResponse ::= SEQUENCE {
-        //   responseStatus ENUMERATED,
-        //   responseBytes [0] EXPLICIT ResponseBytes OPTIONAL
-        // }
-        let (_, outer) = parse_der(response_bytes).map_err(|e| OcspError::ResponseParseError {
-            message: format!("Failed to parse OCSP response: {:?}", e),
-        })?;
+/// Hashes that identify an issuer in OCSP: its name, then its key
+fn issuer_hashes(issuer: &X509Certificate) -> ([u8; 20], [u8; 20]) {
+    (
+        Sha1::digest(issuer.subject().as_raw()).into(),
+        Sha1::digest(&*issuer.public_key().subject_public_key.data).into(),
+    )
+}
 
-        let outer_seq = outer
-            .as_sequence()
-            .map_err(|_| OcspError::ResponseParseError {
-                message: "OCSP response is not a SEQUENCE".to_string(),
-            })?;
+fn build_request(cert: &[u8], issuer: &[u8]) -> Result<Vec<u8>, OcspError> {
+    let (cert, issuer) = (parse(cert, "server")?, parse(issuer, "issuer")?);
+    let (name, key) = issuer_hashes(&issuer);
+    let mut id = vec![0x30, 0x07, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A]; // SHA-1
+    id.extend(tlv(0x04, &name));
+    id.extend(tlv(0x04, &key));
+    // The serial's own bytes, so its sign bit survives.
+    id.extend(tlv(0x02, cert.raw_serial()));
+    // CertID, Request, requestList, TBSRequest and OCSPRequest are nested sequences.
+    Ok((0..5).fold(id, |inner, _| tlv(0x30, &inner)))
+}
 
-        if outer_seq.is_empty() {
-            return Err(OcspError::ResponseParseError {
-                message: "Empty OCSP response".to_string(),
-            });
-        }
+fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match body.len() {
+        n if n < 0x80 => out.push(n as u8),
+        n if n < 0x100 => out.extend([0x81, n as u8]),
+        n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend(body);
+    out
+}
 
-        // responseStatus
-        let status_val = outer_seq[0]
-            .as_u32()
-            .map_err(|_| OcspError::ResponseParseError {
-                message: "Invalid responseStatus".to_string(),
-            })?;
+/// Minimal DER walker: each step gives a tag, its contents, and its raw bytes
+struct Der<'a>(&'a [u8]);
 
-        // 0 = successful, 1 = malformedRequest, 2 = internalError,
-        // 3 = tryLater, 5 = sigRequired, 6 = unauthorized
-        if status_val != 0 {
-            let status_name = match status_val {
-                1 => "malformedRequest",
-                2 => "internalError",
-                3 => "tryLater",
-                5 => "sigRequired",
-                6 => "unauthorized",
-                _ => "unknown",
-            };
-            return Ok(OcspResponseMeta {
-                status: RevocationStatus::Unknown {
-                    reason: format!("OCSP responder returned: {}", status_name),
-                },
-                this_update: None,
-                next_update: None,
-            });
-        }
+impl<'a> Iterator for Der<'a> {
+    type Item = (u8, &'a [u8], &'a [u8]);
 
-        // responseBytes [0] EXPLICIT ResponseBytes
-        if outer_seq.len() < 2 {
-            return Err(OcspError::ResponseParseError {
-                message: "No responseBytes in successful OCSP response".to_string(),
-            });
-        }
-
-        // Parse the [0] EXPLICIT wrapper
-        let response_bytes_wrapper = &outer_seq[1];
-        let response_bytes_content =
-            response_bytes_wrapper
-                .as_slice()
-                .map_err(|_| OcspError::ResponseParseError {
-                    message: "Failed to read responseBytes wrapper".to_string(),
-                })?;
-
-        let (_, resp_bytes_seq) =
-            parse_der(response_bytes_content).map_err(|e| OcspError::ResponseParseError {
-                message: format!("Failed to parse ResponseBytes: {:?}", e),
-            })?;
-
-        let resp_bytes =
-            resp_bytes_seq
-                .as_sequence()
-                .map_err(|_| OcspError::ResponseParseError {
-                    message: "ResponseBytes is not a SEQUENCE".to_string(),
-                })?;
-
-        if resp_bytes.len() < 2 {
-            return Err(OcspError::ResponseParseError {
-                message: "ResponseBytes missing fields".to_string(),
-            });
-        }
-
-        // responseType OID (should be id-pkix-ocsp-basic 1.3.6.1.5.5.7.48.1.1)
-        // response OCTET STRING containing BasicOCSPResponse
-        let basic_response_bytes =
-            resp_bytes[1]
-                .as_slice()
-                .map_err(|_| OcspError::ResponseParseError {
-                    message: "Failed to read BasicOCSPResponse bytes".to_string(),
-                })?;
-
-        // BasicOCSPResponse ::= SEQUENCE {
-        //   tbsResponseData ResponseData,
-        //   signatureAlgorithm AlgorithmIdentifier,
-        //   signature BIT STRING,
-        //   certs [0] EXPLICIT SEQUENCE OF Certificate OPTIONAL
-        // }
-        let (_, basic_seq_obj) =
-            parse_der(basic_response_bytes).map_err(|e| OcspError::ResponseParseError {
-                message: format!("Failed to parse BasicOCSPResponse: {:?}", e),
-            })?;
-
-        let basic_seq = basic_seq_obj
-            .as_sequence()
-            .map_err(|_| OcspError::ResponseParseError {
-                message: "BasicOCSPResponse is not a SEQUENCE".to_string(),
-            })?;
-
-        if basic_seq.is_empty() {
-            return Err(OcspError::ResponseParseError {
-                message: "Empty BasicOCSPResponse".to_string(),
-            });
-        }
-
-        // ResponseData ::= SEQUENCE {
-        //   version [0] EXPLICIT Version DEFAULT v1,
-        //   responderID ResponderID,
-        //   producedAt GeneralizedTime,
-        //   responses  SEQUENCE OF SingleResponse,
-        //   responseExtensions [1] EXPLICIT Extensions OPTIONAL
-        // }
-        let response_data =
-            basic_seq[0]
-                .as_sequence()
-                .map_err(|_| OcspError::ResponseParseError {
-                    message: "ResponseData is not a SEQUENCE".to_string(),
-                })?;
-
-        // Find the responses field (SEQUENCE OF SingleResponse)
-        // It could be at index 2 or 3 depending on whether version is present
-        let serial_to_match = {
-            let (_, cert) =
-                X509Certificate::from_der(cert_der).map_err(|e| OcspError::ResponseParseError {
-                    message: format!("Failed to parse certificate: {:?}", e),
-                })?;
-            cert.serial.to_bytes_be()
+    fn next(&mut self) -> Option<Self::Item> {
+        let tag = *self.0.first()?;
+        let first = *self.0.get(1)? as usize;
+        let (len, head) = if first < 0x80 {
+            (first, 2)
+        } else {
+            let n = first & 0x7F;
+            if n == 0 || n > 4 {
+                return None;
+            }
+            let len = self
+                .0
+                .get(2..2 + n)?
+                .iter()
+                .fold(0usize, |l, b| l << 8 | *b as usize);
+            (len, 2 + n)
         };
+        let raw = self.0.get(..head.checked_add(len)?)?;
+        self.0 = &self.0[raw.len()..];
+        Some((tag, &raw[head..], raw))
+    }
+}
 
-        // Iterate through ResponseData fields looking for SEQUENCE OF SingleResponse
-        for item in response_data {
-            if let Ok(responses) = item.as_sequence() {
-                // Each element should be a SingleResponse SEQUENCE
-                for single_resp in responses {
-                    if let Ok(sr_seq) = single_resp.as_sequence() {
-                        // SingleResponse ::= SEQUENCE {
-                        //   certID CertID,
-                        //   certStatus CertStatus,
-                        //   thisUpdate GeneralizedTime,
-                        //   nextUpdate [0] EXPLICIT GeneralizedTime OPTIONAL,
-                        //   ...
-                        // }
-                        if sr_seq.len() >= 2 {
-                            // Check if this SingleResponse matches our certificate
-                            if let Ok(cert_id_seq) = sr_seq[0].as_sequence() {
-                                // CertID has serialNumber as last field
-                                if let Some(last) = cert_id_seq.last() {
-                                    if let Ok(resp_serial) = last.as_slice() {
-                                        let resp_serial_trimmed = trim_leading_zeros(resp_serial);
-                                        let cert_serial_trimmed =
-                                            trim_leading_zeros(&serial_to_match);
+impl<'a> Der<'a> {
+    /// Step into the next element, which must have this tag
+    fn enter(&mut self, tag: u8, what: &str) -> Result<Der<'a>, OcspError> {
+        match self.next() {
+            Some((t, body, _)) if t == tag => Ok(Der(body)),
+            _ => Err(bad(format!("missing {what} in the OCSP response"))),
+        }
+    }
+    fn next_if(&mut self, tag: u8) -> Option<&'a [u8]> {
+        (self.0.first() == Some(&tag))
+            .then(|| self.next())
+            .flatten()
+            .map(|e| e.1)
+    }
+}
 
-                                        if resp_serial_trimmed == cert_serial_trimmed {
-                                            return self.build_ocsp_meta(&sr_seq[1], sr_seq);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+fn time(body: &[u8]) -> Option<DateTime<Utc>> {
+    let text = std::str::from_utf8(body).ok()?.get(..14)?;
+    Some(
+        NaiveDateTime::parse_from_str(text, "%Y%m%d%H%M%S")
+            .ok()?
+            .and_utc(),
+    )
+}
 
-                // If we found a responses sequence but didn't match the serial,
-                // check the first response anyway (common case: single cert)
-                if let Some(first_resp) = responses.first() {
-                    if let Ok(sr_seq) = first_resp.as_sequence() {
-                        if sr_seq.len() >= 2 {
-                            return self.build_ocsp_meta(&sr_seq[1], sr_seq);
-                        }
-                    }
+/// Verify an OCSP response and find the answer for one certificate
+fn read_response(
+    response: &[u8],
+    cert: &[u8],
+    issuer: &[u8],
+    now: DateTime<Utc>,
+) -> Result<Answer, OcspError> {
+    let (cert, issuer) = pair(cert, issuer)?;
+
+    let mut outer = Der(response).enter(0x30, "OCSPResponse")?;
+    let status = outer.enter(0x0A, "status")?.0;
+    if status != [0] {
+        let why = match status {
+            [1] => "malformed request",
+            [2] => "internal error",
+            [3] => "try again later",
+            [5] => "a signed request is required",
+            [6] => "not authorised for this certificate",
+            _ => "unknown error",
+        };
+        return Err(OcspError::ResponderError {
+            message: why.into(),
+        });
+    }
+    let mut wrapper = outer
+        .enter(0xA0, "response")?
+        .enter(0x30, "ResponseBytes")?;
+    wrapper.enter(0x06, "type")?;
+    let mut basic = wrapper
+        .enter(0x04, "body")?
+        .enter(0x30, "BasicOCSPResponse")?;
+
+    let Some((0x30, data, signed)) = basic.next() else {
+        return Err(bad("missing data in the OCSP response"));
+    };
+    let Some((0x30, _, algorithm)) = basic.next() else {
+        return Err(bad("missing signature algorithm in the OCSP response"));
+    };
+    let Some((0x03, _, signature)) = basic.next() else {
+        return Err(bad("missing signature in the OCSP response"));
+    };
+    let signer_certs = basic
+        .next_if(0xA0)
+        .and_then(|b| Der(b).next())
+        .map_or(&[][..], |s| s.1);
+    check_signature(signed, algorithm, signature, signer_certs, &issuer)?;
+
+    let (name_hash, key_hash) = issuer_hashes(&issuer);
+    let mut data = Der(data);
+    data.next_if(0xA0); // version
+    data.next(); // responder
+    data.enter(0x18, "date")?;
+    for (_, single, _) in data.enter(0x30, "answers")? {
+        let mut single = Der(single);
+        let mut id = single.enter(0x30, "certificate ID")?;
+        let algorithm = id.enter(0x30, "hash")?.enter(0x06, "hash name")?.0;
+        let (name, key, serial) = (
+            id.enter(0x04, "issuer name")?.0,
+            id.enter(0x04, "issuer key")?.0,
+            id.enter(0x02, "serial number")?.0,
+        );
+        let sha1 = algorithm == [0x2B, 0x0E, 0x03, 0x02, 0x1A];
+        if trim(serial) != trim(cert.raw_serial())
+            || (sha1 && (name != name_hash || key != key_hash))
+        {
+            continue;
+        }
+        let Some((tag, status, _)) = single.next() else {
+            break;
+        };
+        let status = match tag & 0x1F {
+            0 => RevocationStatus::Good,
+            1 => {
+                let mut info = Der(status);
+                RevocationStatus::Revoked {
+                    revocation_date: info.next_if(0x18).and_then(time).map(show),
+                    reason: info
+                        .next_if(0xA0)
+                        .and_then(|b| Der(b).next())
+                        .and_then(|r| r.1.first().copied())
+                        .map(|c| reason(c).to_string()),
                 }
             }
-        }
-
-        Ok(OcspResponseMeta {
-            status: RevocationStatus::Unknown {
-                reason: "Could not find matching SingleResponse in OCSP response".to_string(),
+            _ => RevocationStatus::Unknown {
+                reason: "the responder does not know this certificate".into(),
             },
-            this_update: None,
-            next_update: None,
-        })
-    }
-
-    /// Build OCSP response metadata from a SingleResponse
-    fn build_ocsp_meta(
-        &self,
-        cert_status_obj: &x509_parser::der_parser::ber::BerObject,
-        single_response: &[x509_parser::der_parser::ber::BerObject],
-    ) -> Result<OcspResponseMeta, OcspError> {
-        let status = self.parse_cert_status(cert_status_obj)?;
-
-        // Extract thisUpdate (index 2) and nextUpdate (index 3, optional tagged [0])
-        let this_update = single_response
-            .get(2)
-            .and_then(|obj| extract_generalized_time(obj));
-
-        let next_update = single_response
-            .get(3)
-            .and_then(|obj| extract_generalized_time(obj));
-
-        Ok(OcspResponseMeta {
+        };
+        let this_update =
+            time(single.enter(0x18, "date")?.0).ok_or_else(|| bad("unreadable date"))?;
+        let next_update = single
+            .next_if(0xA0)
+            .and_then(|b| Der(b).next())
+            .and_then(|t| time(t.1));
+        check_current(this_update, next_update, now)?;
+        return Ok(Answer {
             status,
             this_update,
             next_update,
-        })
+        });
     }
+    Err(bad("the OCSP response is about a different certificate"))
+}
 
-    /// Parse a CertStatus ASN.1 value
-    fn parse_cert_status(
-        &self,
-        cert_status: &x509_parser::der_parser::ber::BerObject,
-    ) -> Result<RevocationStatus, OcspError> {
-        // CertStatus ::= CHOICE {
-        //   good        [0] IMPLICIT NULL,
-        //   revoked     [1] IMPLICIT RevokedInfo,
-        //   unknown     [2] IMPLICIT UnknownInfo
-        // }
-        let tag = cert_status.header.tag();
+fn trim(serial: &[u8]) -> &[u8] {
+    let zeros = serial.iter().take_while(|b| **b == 0).count();
+    &serial[zeros..]
+}
 
-        match tag.0 {
-            0 => Ok(RevocationStatus::Good),
-            1 => {
-                // RevokedInfo ::= SEQUENCE {
-                //   revocationTime GeneralizedTime,
-                //   revocationReason [0] EXPLICIT CRLReason OPTIONAL
-                // }
-                // Try to extract the revocation time from the content
-                let revocation_date = cert_status.as_slice().ok().and_then(|bytes| {
-                    // The content is a GeneralizedTime followed optionally by reason
-                    // GeneralizedTime is typically ASCII like "20240101000000Z"
-                    if bytes.len() >= 15 {
-                        std::str::from_utf8(&bytes[..15])
-                            .ok()
-                            .map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                });
+fn reason(code: u8) -> &'static str {
+    match code {
+        1 => "key compromise",
+        2 => "CA compromise",
+        3 => "affiliation changed",
+        4 => "superseded",
+        5 => "cessation of operation",
+        6 => "on hold",
+        9 => "privilege withdrawn",
+        10 => "AA compromise",
+        _ => "unspecified",
+    }
+}
 
-                Ok(RevocationStatus::Revoked {
-                    revocation_date,
-                    reason: None,
-                })
-            }
-            2 => Ok(RevocationStatus::Unknown {
-                reason: "Responder reported unknown status".to_string(),
-            }),
-            _ => Ok(RevocationStatus::Unknown {
-                reason: format!("Unexpected CertStatus tag: {}", tag.0),
-            }),
+/// Reject answers from the future, or that have run out. Clocks may be five minutes off.
+fn check_current(
+    from: DateTime<Utc>,
+    until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<(), OcspError> {
+    let slack = chrono::Duration::minutes(5);
+    if from > now + slack {
+        return Err(bad("the answer is dated in the future"));
+    }
+    if until.is_some_and(|t| t + slack < now) {
+        return Err(bad("the answer is out of date"));
+    }
+    Ok(())
+}
+
+/// An OCSP response is signed by the issuer, or by a certificate the issuer
+/// signed specifically for the job.
+fn check_signature(
+    signed: &[u8],
+    algorithm: &[u8],
+    signature: &[u8],
+    signer_certs: &[u8],
+    issuer: &X509Certificate,
+) -> Result<(), OcspError> {
+    let (_, algorithm) = AlgorithmIdentifier::from_der(algorithm)
+        .map_err(|_| bad("unreadable signature algorithm"))?;
+    let (_, bits) = x509_parser::asn1_rs::BitString::from_der(signature)
+        .map_err(|_| bad("unreadable signature"))?;
+    let good = |key: &SubjectPublicKeyInfo| {
+        x509_parser::verify::verify_signature(key, &algorithm, &bits, signed).is_ok()
+    };
+    if good(issuer.public_key()) {
+        return Ok(());
+    }
+    for (_, _, raw) in Der(signer_certs) {
+        let Ok((_, signer)) = X509Certificate::from_der(raw) else {
+            continue;
+        };
+        let appointed = signer
+            .extended_key_usage()
+            .is_ok_and(|e| e.is_some_and(|e| e.value.ocsp_signing));
+        if appointed
+            && signer.validity().is_valid()
+            && signer.issuer() == issuer.subject()
+            && signer.verify_signature(Some(issuer.public_key())).is_ok()
+            && good(signer.public_key())
+        {
+            return Ok(());
         }
     }
+    Err(bad("the answer is not signed by the certificate's issuer"))
 }
 
-/// Encode a DER length
-fn der_encode_length(buf: &mut Vec<u8>, len: usize) {
-    if len < 128 {
-        buf.push(len as u8);
-    } else if len < 256 {
-        buf.push(0x81);
-        buf.push(len as u8);
-    } else {
-        buf.push(0x82);
-        buf.push((len >> 8) as u8);
-        buf.push((len & 0xff) as u8);
+fn read_crl(
+    body: &[u8],
+    cert: &[u8],
+    issuer: &[u8],
+    url: &str,
+    now: DateTime<Utc>,
+) -> Result<RevocationInfo, OcspError> {
+    let (cert, issuer) = pair(cert, issuer)?;
+    let pem = ::pem::parse(body).map(|p| p.into_contents());
+    let der = pem.as_deref().unwrap_or(body);
+    let (_, crl) = CertificateRevocationList::from_der(der)
+        .map_err(|_| bad("the download is not a revocation list"))?;
+    if crl.issuer() != issuer.subject() || crl.verify_signature(issuer.public_key()).is_err() {
+        return Err(bad(
+            "the revocation list is not signed by the certificate's issuer",
+        ));
     }
+    let when = |t: ASN1Time| DateTime::from_timestamp(t.timestamp(), 0).unwrap_or_default();
+    let (from, until) = (when(crl.last_update()), crl.next_update().map(when));
+    check_current(from, until, now)?;
+
+    let entry = crl
+        .iter_revoked_certificates()
+        .find(|r| trim(r.raw_serial()) == trim(cert.raw_serial()));
+    Ok(RevocationInfo {
+        status: match entry {
+            None => RevocationStatus::Good,
+            Some(r) => RevocationStatus::Revoked {
+                revocation_date: Some(show(when(r.revocation_date))),
+                reason: r.reason_code().map(|(_, c)| reason(c.0).to_string()),
+            },
+        },
+        method: RevocationCheckMethod::Crl,
+        source_url: Some(url.to_string()),
+        stapled: false,
+        response_issuer: Some(crl.issuer().to_string()),
+        this_update: Some(show(from)),
+        next_update: until.map(show),
+        crl_entries: Some(crl.iter_revoked_certificates().count()),
+    })
 }
 
-/// Wrap content in a DER SEQUENCE
-fn der_wrap_sequence(content: &[u8]) -> Vec<u8> {
-    let mut result = Vec::new();
-    result.push(0x30); // SEQUENCE tag
-    der_encode_length(&mut result, content.len());
-    result.extend_from_slice(content);
-    result
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::*;
+    use x509_parser::prelude::FromDer;
 
-/// Trim leading zero bytes from a byte slice (for serial number comparison)
-fn trim_leading_zeros(bytes: &[u8]) -> &[u8] {
-    let pos = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
-    &bytes[pos..]
-}
+    struct Ca {
+        params: CertificateParams,
+        key: KeyPair,
+        der: Vec<u8>,
+    }
 
-/// Extract a GeneralizedTime string from a BER object.
-/// Handles both direct GeneralizedTime values and [0] EXPLICIT wrappers.
-fn extract_generalized_time(obj: &x509_parser::der_parser::ber::BerObject) -> Option<String> {
-    // First try: raw content is the time string directly (GeneralizedTime)
-    if let Ok(bytes) = obj.as_slice() {
-        // Filter to only printable ASCII (the time string like "20260208110838Z")
-        let ascii: Vec<u8> = bytes
-            .iter()
-            .copied()
-            .filter(|b| b.is_ascii_graphic())
-            .collect();
-        if ascii.len() >= 14 {
-            if let Ok(s) = std::str::from_utf8(&ascii) {
-                return Some(format_generalized_time(s));
+    fn ca(name: &str) -> Ca {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let der = params.self_signed(&key).unwrap().der().to_vec();
+        Ca { params, key, der }
+    }
+
+    impl Ca {
+        fn issue(&self, serial: u64, signer: bool) -> (Vec<u8>, KeyPair) {
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut p = CertificateParams::new(vec!["example.com".into()]).unwrap();
+            p.serial_number = Some(serial.into());
+            if signer {
+                p.extended_key_usages = vec![ExtendedKeyUsagePurpose::OcspSigning];
             }
+            let issuer = Issuer::from_params(&self.params, &self.key);
+            (p.signed_by(&key, &issuer).unwrap().der().to_vec(), key)
         }
     }
 
-    // Second try: parse as DER to unwrap any EXPLICIT tagging
-    if let Ok(raw) = obj.as_slice() {
-        if let Ok((_, inner)) = parse_der(raw) {
-            if let Ok(inner_bytes) = inner.as_slice() {
-                let ascii: Vec<u8> = inner_bytes
-                    .iter()
-                    .copied()
-                    .filter(|b| b.is_ascii_graphic())
-                    .collect();
-                if ascii.len() >= 14 {
-                    if let Ok(s) = std::str::from_utf8(&ascii) {
-                        return Some(format_generalized_time(s));
-                    }
-                }
-            }
+    /// Build an OCSP response for `cert`, signed by `key`
+    fn respond(
+        cert: &[u8],
+        issuer: &[u8],
+        status: &[u8],
+        next: &str,
+        key: &KeyPair,
+        with: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let request = build_request(cert, issuer).unwrap();
+        // The CertID is the innermost sequence of the request.
+        let id = (0..4).fold(&request[..], |d, _| Der(d).next().unwrap().1);
+        let mut single = id.to_vec();
+        single.extend(status);
+        single.extend(tlv(0x18, b"20250101000000Z"));
+        single.extend(tlv(0xA0, &tlv(0x18, next.as_bytes())));
+        let mut data = tlv(0xA2, &tlv(0x04, &[0; 20]));
+        data.extend(tlv(0x18, b"20250101000000Z"));
+        data.extend(tlv(0x30, &tlv(0x30, &single)));
+        let data = tlv(0x30, &data);
+        let mut bits = vec![0];
+        bits.extend(key.sign(&data).unwrap());
+        let mut basic = data;
+        basic.extend(tlv(
+            0x30,
+            &tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, 2]),
+        ));
+        basic.extend(tlv(0x03, &bits));
+        if let Some(c) = with {
+            basic.extend(tlv(0xA0, &tlv(0x30, c)));
+        }
+        let mut bytes = tlv(0x06, &[0x2B, 6, 1, 5, 5, 7, 48, 1, 1]);
+        bytes.extend(tlv(0x04, &tlv(0x30, &basic)));
+        let mut out = vec![0x0A, 1, 0];
+        out.extend(tlv(0xA0, &tlv(0x30, &bytes)));
+        tlv(0x30, &out)
+    }
+
+    fn at() -> DateTime<Utc> {
+        "2025-01-02T00:00:00Z".parse().unwrap()
+    }
+    /// A server can send a certificate it made itself, with the real CA's name
+    #[test]
+    fn an_impostor_with_the_same_name_is_not_the_issuer() {
+        let (real, fake) = (ca("CA"), ca("CA"));
+        let (cert, _) = real.issue(7, false);
+        assert!(signed_by(&cert, &real.der));
+        assert!(!signed_by(&cert, &fake.der));
+        let answer = respond(&cert, &fake.der, GOOD, LATER, &fake.key, None);
+        assert!(read_response(&answer, &cert, &fake.der, at()).is_err());
+    }
+
+    const GOOD: &[u8] = &[0x80, 0];
+    const LATER: &str = "20250108000000Z";
+
+    #[test]
+    fn accepts_an_answer_signed_by_the_issuer() {
+        let ca = ca("CA");
+        let (cert, _) = ca.issue(0x99, false);
+        let r = respond(&cert, &ca.der, GOOD, LATER, &ca.key, None);
+        let a = read_response(&r, &cert, &ca.der, at()).unwrap();
+        assert!(matches!(a.status, RevocationStatus::Good));
+    }
+
+    #[test]
+    fn accepts_an_appointed_signer_but_not_just_any_certificate() {
+        let ca = ca("CA");
+        let (cert, _) = ca.issue(1, false);
+        for (appointed, ok) in [(true, true), (false, false)] {
+            let (signer, key) = ca.issue(2, appointed);
+            let r = respond(&cert, &ca.der, GOOD, LATER, &key, Some(&signer));
+            assert_eq!(read_response(&r, &cert, &ca.der, at()).is_ok(), ok);
         }
     }
 
-    None
-}
-
-/// Format a GeneralizedTime string (e.g. "20260208110838Z") into a readable date
-fn format_generalized_time(s: &str) -> String {
-    // GeneralizedTime: YYYYMMDDHHmmSSZ or YYYYMMDDHHmmSS.fracZ
-    let s = s.trim_end_matches('Z');
-    if s.len() >= 14 {
-        format!(
-            "{}-{}-{} {}:{}:{} UTC",
-            &s[0..4],
-            &s[4..6],
-            &s[6..8],
-            &s[8..10],
-            &s[10..12],
-            &s[12..14]
-        )
-    } else {
-        s.to_string()
+    #[test]
+    fn rejects_forged_stale_and_misdirected_answers() {
+        let (ca, other) = (ca("CA"), ca("CA"));
+        let (cert, _) = ca.issue(1, false);
+        let (second, _) = ca.issue(2, false);
+        let forged = respond(&cert, &ca.der, GOOD, LATER, &other.key, None);
+        let stale = respond(&cert, &ca.der, GOOD, "20250101120000Z", &ca.key, None);
+        let wrong = respond(&second, &ca.der, GOOD, LATER, &ca.key, None);
+        for (r, why) in [
+            (forged, "not signed"),
+            (stale, "out of date"),
+            (wrong, "different"),
+        ] {
+            let e = read_response(&r, &cert, &ca.der, at())
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(why), "{e}");
+        }
     }
-}
 
-/// Parse a DER-encoded blob using x509-parser's der_parser
-fn parse_der(
-    bytes: &[u8],
-) -> Result<
-    (&[u8], x509_parser::der_parser::ber::BerObject<'_>),
-    x509_parser::nom::Err<x509_parser::der_parser::error::BerError>,
-> {
-    x509_parser::der_parser::parse_der(bytes)
+    #[test]
+    fn reads_revocation_date_and_reason() {
+        let ca = ca("CA");
+        let (cert, _) = ca.issue(1, false);
+        let mut info = tlv(0x18, b"20241225083000Z");
+        info.extend(tlv(0xA0, &[0x0A, 1, 1]));
+        let r = respond(&cert, &ca.der, &tlv(0xA1, &info), LATER, &ca.key, None);
+        match read_response(&r, &cert, &ca.der, at()).unwrap().status {
+            RevocationStatus::Revoked {
+                revocation_date,
+                reason,
+            } => {
+                assert_eq!(revocation_date.unwrap(), "2024-12-25 08:30:00 UTC");
+                assert_eq!(reason.unwrap(), "key compromise");
+            }
+            s => panic!("{s}"),
+        }
+    }
+
+    #[test]
+    fn crl_must_be_signed_by_the_issuer() {
+        let (real, fake) = (ca("CA"), ca("CA"));
+        let (cert, _) = real.issue(7, false);
+        let crl = |ca: &Ca| {
+            let list = CertificateRevocationListParams {
+                this_update: date_time_ymd(2025, 1, 1),
+                next_update: date_time_ymd(2025, 1, 8),
+                crl_number: 1.into(),
+                issuing_distribution_point: None,
+                revoked_certs: vec![RevokedCertParams {
+                    serial_number: 7.into(),
+                    revocation_time: date_time_ymd(2024, 12, 30),
+                    reason_code: Some(RevocationReason::Superseded),
+                    invalidity_date: None,
+                }],
+                key_identifier_method: KeyIdMethod::Sha256,
+            };
+            let issuer = Issuer::from_params(&ca.params, &ca.key);
+            list.signed_by(&issuer).unwrap().der().to_vec()
+        };
+        let good = read_crl(&crl(&real), &cert, &real.der, "http://x", at()).unwrap();
+        assert!(matches!(good.status, RevocationStatus::Revoked { .. }));
+        let e = read_crl(&crl(&fake), &cert, &real.der, "http://x", at()).unwrap_err();
+        assert!(e.to_string().contains("not signed"));
+        assert!(X509Certificate::from_der(&cert).is_ok());
+    }
 }
