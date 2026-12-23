@@ -1,7 +1,7 @@
 # Releasing
 
 1. Set the version in `Cargo.toml` and run `cargo build`, so that `Cargo.lock` follows.
-2. Merge to `main`, and wait for Checks to pass.
+2. Merge to `main`, and wait for Checks to pass. Wait for Release caches too, or the release builds everything again and takes longer.
 3. Push a tag with the same version: `git tag v1.1.0 && git push origin v1.1.0`.
 
 The Release workflow builds everything, signs it, makes the GitHub release, updates Homebrew and winget, and has the website built again. To try the builds without releasing, run it by hand from the Actions page: it publishes nothing, and the files are on the run's page.

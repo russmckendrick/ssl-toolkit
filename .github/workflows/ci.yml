@@ -8,6 +8,16 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces the checks of the last one.
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Tests need no debugging symbols, and leaving them out makes builds faster
+  # and caches much smaller. GitHub keeps 10 GB for the whole repository.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
   test:
     name: "🦀 Core and command (${{ matrix.os }})"
@@ -25,6 +35,9 @@ jobs:
           components: clippy, rustfmt
       - name: "⚡ Restore the Rust cache"
         uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests read what main saved. Their own would push it out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: "🎨 Formatting and lints"
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -50,6 +63,9 @@ jobs:
           components: clippy
       - name: "⚡ Restore the Rust cache"
         uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests read what main saved. Their own would push it out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: "🐧 Install Linux packages"
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-desktop-deps

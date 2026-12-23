@@ -1,0 +1,106 @@
+name: "🔥 Release caches"
+
+# Builds what a release builds, so that release.yml has its Rust packages ready.
+# A tag can only read caches that were saved on main. GitHub deletes a cache
+# that nothing has used for a week, so this runs for every push.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-caches-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The same in cache.yml and release.yml, as it is part of a cache's key. Only
+  # the tests use it: they need no debugging symbols.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  linux:
+    name: "🐧 Command for Linux (${{ matrix.os }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🦀 Install Rust"
+        uses: dtolnay/rust-toolchain@stable
+      - name: "⚡ Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-command
+      - name: "🏗️ Build"
+        run: cargo build --release --locked
+      - name: "🧪 Build the tests"
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --no-run
+
+  linux-desktop:
+    name: "🐧 App for Linux (${{ matrix.os }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🦀 Install Rust"
+        uses: dtolnay/rust-toolchain@stable
+      - name: "⚡ Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-app
+      - name: "🧰 Install Linux packages"
+        uses: ./.github/actions/linux-desktop-deps
+      - name: "🏗️ Build"
+        run: cargo build --release --locked -p ssl-toolkit-desktop
+
+  macos:
+    name: "🍎 Command and app for macOS"
+    runs-on: macos-latest
+    steps:
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🦀 Install Rust"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: "⚡ Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+      - name: "🏗️ Build"
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target"
+            cargo build --release --locked --target "$target" -p ssl-toolkit-desktop
+          done
+
+  windows:
+    name: "🪟 Command and app for Windows"
+    runs-on: windows-latest
+    steps:
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🦀 Install Rust"
+        uses: dtolnay/rust-toolchain@stable
+      - name: "⚡ Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+      - name: "🏗️ Build"
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "The command did not build" }
+          cargo build --release --locked -p ssl-toolkit-desktop
+          if ($LASTEXITCODE -ne 0) { throw "The app did not build" }

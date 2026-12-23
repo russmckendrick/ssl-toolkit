@@ -77,6 +77,7 @@ Runs the tests on Linux (both kinds), macOS and Windows for every pull request a
 
 `docs/releasing.md` has the steps, the secrets and how signing works. `release.yml` runs for a `v*` tag, and by hand to build without publishing. It then calls `update-tap.yml` and `update-winget.yml`.
 
+- `cache.yml` builds the same things on `main`, so that a release has its Rust packages ready. Keep its build commands and cache keys the same as in `release.yml`.
 - Do not rename release files: Homebrew, winget and the app's own updates look for them.
 - Never change `UpgradeCode` in `packaging/windows/ssl-toolkit.wxs`, or updates will install a second copy.
 - SimplySign codes work once, and failed logins lock the account. Do not run signing again without knowing why it failed.

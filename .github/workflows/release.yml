@@ -12,6 +12,14 @@ permissions:
   contents: read
 
 # A secret that is missing, or still says REPLACE_ME, counts as not set.
+#
+# The Rust caches come from cache.yml. Its keys and build commands must match
+# the ones here. A tag cannot read what another tag saved, so nothing is saved.
+
+env:
+  # The same in cache.yml and release.yml, as it is part of a cache's key. Only
+  # the tests use it: they need no debugging symbols.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   ready:
@@ -59,6 +67,11 @@ jobs:
         uses: actions/checkout@v6
       - name: "🦀 Install Rust"
         uses: dtolnay/rust-toolchain@stable
+      - name: "⚡ Restore the Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-command
+          save-if: false
       - name: "🧪 Test"
         if: matrix.run_tests
         run: cargo test --locked
@@ -94,6 +107,11 @@ jobs:
         uses: actions/checkout@v6
       - name: "🦀 Install Rust"
         uses: dtolnay/rust-toolchain@stable
+      - name: "⚡ Restore the Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-app
+          save-if: false
       - name: "🧰 Install Linux packages"
         uses: ./.github/actions/linux-desktop-deps
       - name: "🏗️ Build"
@@ -125,6 +143,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: "⚡ Restore the Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
 
       - name: "🏗️ Build the command"
         run: |
@@ -233,6 +256,11 @@ jobs:
         uses: actions/checkout@v6
       - name: "🦀 Install Rust"
         uses: dtolnay/rust-toolchain@stable
+      - name: "⚡ Restore the Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
       - name: "🏗️ Build"
         shell: pwsh
         run: |
