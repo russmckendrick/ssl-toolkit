@@ -1,4 +1,4 @@
-name: Checks
+name: "🧪 Checks"
 
 on:
   pull_request:
@@ -8,51 +8,83 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces the checks of the last one.
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Tests need no debugging symbols, and leaving them out makes builds faster
+  # and caches much smaller. GitHub keeps 10 GB for the whole repository.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
   test:
+    name: "🦀 Core and command (${{ matrix.os }})"
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🦀 Install Rust"
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: Formatting and lints
+      - name: "⚡ Restore the Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests read what main saved. Their own would push it out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: "🎨 Formatting and lints"
         if: matrix.os == 'ubuntu-latest'
         run: |
           cargo fmt --all --check
           cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - name: "🧪 Test"
+        run: cargo test
 
   # Lints run on every system here, because each has code of its own.
   desktop:
+    name: "🖥️ Desktop app (${{ matrix.os }})"
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🦀 Install Rust"
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - if: runner.os == 'Linux'
+      - name: "⚡ Restore the Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests read what main saved. Their own would push it out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: "🐧 Install Linux packages"
+        if: runner.os == 'Linux'
         uses: ./.github/actions/linux-desktop-deps
-      - run: cargo clippy -p ssl-toolkit-desktop --all-targets -- -D warnings
-      - run: cargo test -p ssl-toolkit-desktop
+      - name: "📎 Lint"
+        run: cargo clippy -p ssl-toolkit-desktop --all-targets -- -D warnings
+      - name: "🧪 Test"
+        run: cargo test -p ssl-toolkit-desktop
       # Not signed, and thrown away: this is to find packaging mistakes early.
-      - run: cargo build -p ssl-toolkit-desktop
-      - if: runner.os == 'Linux'
+      - name: "🏗️ Build"
+        run: cargo build -p ssl-toolkit-desktop
+      - name: "🐧 Make the Linux packages"
+        if: runner.os == 'Linux'
         run: ./scripts/package-linux.sh target/debug/ssl-toolkit ssl-toolkit
-      - if: runner.os == 'macOS'
+      - name: "🍎 Make the disk image"
+        if: runner.os == 'macOS'
         run: |
           ./scripts/bundle-macos.sh debug
           ./scripts/package-macos.sh ssl-toolkit.dmg
-      - if: runner.os == 'Windows'
+      - name: "🪟 Make the installer"
+        if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/package-windows.ps1 -Exe target/debug/ssl-toolkit.exe -Out ssl-toolkit.msi

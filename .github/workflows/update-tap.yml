@@ -1,4 +1,4 @@
-name: Update Homebrew Tap
+name: "🍺 Update Homebrew"
 
 on:
   workflow_call:
@@ -18,9 +18,10 @@ permissions:
 
 jobs:
   update-tap:
+    name: "🍺 Formula and cask"
     runs-on: ubuntu-latest
     steps:
-      - name: Get release version
+      - name: "🏷️ Find the version"
         id: version
         env:
           TAG: ${{ inputs.release_tag }}
@@ -30,7 +31,7 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Using version: ${VERSION}"
 
-      - name: Download checksums
+      - name: "🧮 Download the checksums"
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -42,14 +43,14 @@ jobs:
               "${base}/ssl-toolkit-${artifact}.sha256"
           done
 
-      - name: Clone homebrew-tap
+      - name: "📥 Check out the tap"
         uses: actions/checkout@v6
         with:
           repository: ${{ github.repository_owner }}/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: homebrew-tap
 
-      - name: Update the formula and the cask
+      - name: "🍺 Update the formula and the cask"
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |

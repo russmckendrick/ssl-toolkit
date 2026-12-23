@@ -1,4 +1,4 @@
-name: Release
+name: "🚀 Release"
 
 on:
   push:
@@ -12,13 +12,23 @@ permissions:
   contents: read
 
 # A secret that is missing, or still says REPLACE_ME, counts as not set.
+#
+# The Rust caches come from cache.yml. Its keys and build commands must match
+# the ones here. A tag cannot read what another tag saved, so nothing is saved.
+
+env:
+  # The same in cache.yml and release.yml, as it is part of a cache's key. Only
+  # the tests use it: they need no debugging symbols.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   ready:
+    name: "🚦 Ready to release"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - name: The tag matches Cargo.toml
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🏷️ The tag matches Cargo.toml"
         if: github.ref_type == 'tag'
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
@@ -27,7 +37,7 @@ jobs:
             exit 1
           fi
       # macOS will not open an app that is not signed, so do not publish one.
-      - name: The macOS signing secrets are set
+      - name: "🔑 The macOS signing secrets are set"
         if: github.ref_type == 'tag'
         env:
           CAN_SIGN: ${{ !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_CERTIFICATE) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_CERTIFICATE_PASSWORD) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.KEYCHAIN_PASSWORD) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_ISSUER) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_KEY) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_PRIVATE_KEY) }}
@@ -38,6 +48,7 @@ jobs:
           fi
 
   linux:
+    name: "🐧 Command for Linux (${{ matrix.arch }})"
     needs: ready
     strategy:
       matrix:
@@ -52,16 +63,26 @@ jobs:
     env:
       ARTIFACT: ssl-toolkit-cli-linux-${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Run tests
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🦀 Install Rust"
+        uses: dtolnay/rust-toolchain@stable
+      - name: "⚡ Restore the Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-command
+          save-if: false
+      - name: "🧪 Test"
         if: matrix.run_tests
         run: cargo test --locked
-      - run: cargo build --release --locked
-      - run: |
+      - name: "🏗️ Build"
+        run: cargo build --release --locked
+      - name: "🧮 Name it and add a checksum"
+        run: |
           cp target/release/ssl-toolkit-cli "$ARTIFACT"
           sha256sum "$ARTIFACT" > "$ARTIFACT.sha256"
-      - uses: actions/upload-artifact@v6
+      - name: "⬆️ Keep the files"
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ env.ARTIFACT }}
           path: ${{ env.ARTIFACT }}*
@@ -69,6 +90,7 @@ jobs:
 
   # Built on the oldest Ubuntu that GitHub has, so that it runs on more systems.
   linux-desktop:
+    name: "🐧 App for Linux (${{ matrix.arch }})"
     needs: ready
     strategy:
       matrix:
@@ -81,41 +103,60 @@ jobs:
     env:
       ARTIFACT: ssl-toolkit-linux-${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: ./.github/actions/linux-desktop-deps
-      - run: cargo build --release --locked -p ssl-toolkit-desktop
-      - run: |
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🦀 Install Rust"
+        uses: dtolnay/rust-toolchain@stable
+      - name: "⚡ Restore the Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-app
+          save-if: false
+      - name: "🧰 Install Linux packages"
+        uses: ./.github/actions/linux-desktop-deps
+      - name: "🏗️ Build"
+        run: cargo build --release --locked -p ssl-toolkit-desktop
+      - name: "📦 Make the packages"
+        run: |
           ./scripts/package-linux.sh target/release/ssl-toolkit "$ARTIFACT"
           for file in "$ARTIFACT.deb" "$ARTIFACT.tar.gz"; do
             sha256sum "$file" > "$file.sha256"
           done
-      - uses: actions/upload-artifact@v6
+      - name: "⬆️ Keep the files"
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ env.ARTIFACT }}
           path: ${{ env.ARTIFACT }}.*
           if-no-files-found: error
 
   macos:
+    name: "🍎 Command and app for macOS"
     needs: ready
     runs-on: macos-latest
     env:
       DMG: ssl-toolkit-macos-universal.dmg
       CAN_SIGN: ${{ !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_CERTIFICATE) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_CERTIFICATE_PASSWORD) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.KEYCHAIN_PASSWORD) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_ISSUER) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_KEY) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_PRIVATE_KEY) }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🦀 Install Rust"
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: "⚡ Restore the Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
 
-      - name: Build the command
+      - name: "🏗️ Build the command"
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
           cp target/aarch64-apple-darwin/release/ssl-toolkit-cli ssl-toolkit-cli-darwin-arm64
           cp target/x86_64-apple-darwin/release/ssl-toolkit-cli ssl-toolkit-cli-darwin-amd64
 
-      - name: Open the signing certificate
+      - name: "🔑 Open the signing certificate"
         if: env.CAN_SIGN == 'true'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -151,7 +192,7 @@ jobs:
             echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
           } >> "$GITHUB_ENV"
 
-      - name: Sign and notarise the command
+      - name: "🔏 Sign and notarise the command"
         if: env.CAN_SIGN == 'true'
         run: |
           for file in ssl-toolkit-cli-darwin-arm64 ssl-toolkit-cli-darwin-amd64; do
@@ -161,14 +202,14 @@ jobs:
           zip -q "$RUNNER_TEMP/command.zip" ssl-toolkit-cli-darwin-*
           ./scripts/notarise.sh "$RUNNER_TEMP/command.zip"
 
-      - name: Build the app
+      - name: "🖥️ Build the app and its disk image"
         env:
           TARGETS: aarch64-apple-darwin x86_64-apple-darwin
         run: |
           ./scripts/bundle-macos.sh release
           ./scripts/package-macos.sh "$DMG"
 
-      - name: Check the disk image as a new Mac would
+      - name: "🔎 Check the disk image as a new Mac would"
         if: env.CAN_SIGN == 'true'
         run: |
           xcrun stapler validate "$DMG"
@@ -179,15 +220,17 @@ jobs:
           xcrun stapler validate "$mount/ssl-toolkit.app"
           spctl -a -vv -t execute "$mount/ssl-toolkit.app"
 
-      - name: Say if it is not signed
+      - name: "⚠️ Say if it is not signed"
         if: env.CAN_SIGN != 'true'
         run: echo "::notice::The macOS files are not signed, because the APPLE_* secrets are not set."
 
-      - run: |
+      - name: "🧮 Add checksums"
+        run: |
           for file in ssl-toolkit-cli-darwin-arm64 ssl-toolkit-cli-darwin-amd64 "$DMG"; do
             shasum -a 256 "$file" > "$file.sha256"
           done
-      - uses: actions/upload-artifact@v6
+      - name: "⬆️ Keep the files"
+        uses: actions/upload-artifact@v6
         with:
           name: macos
           path: |
@@ -196,6 +239,7 @@ jobs:
           if-no-files-found: error
 
   windows:
+    name: "🪟 Command and app for Windows"
     needs: ready
     runs-on: windows-latest
     # One SimplySign login at a time: a code works once, so a second login at
@@ -208,9 +252,16 @@ jobs:
       MSI: ssl-toolkit-windows-amd64.msi
       CAN_SIGN: ${{ !contains(fromJSON('["", "REPLACE_ME"]'), secrets.CERTUM_USERNAME) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.CERTUM_OTP_URI) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.CERTUM_CERT_SHA1) }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build
+      - name: "📥 Check out the code"
+        uses: actions/checkout@v6
+      - name: "🦀 Install Rust"
+        uses: dtolnay/rust-toolchain@stable
+      - name: "⚡ Restore the Rust cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
+      - name: "🏗️ Build"
         shell: pwsh
         run: |
           cargo build --release --locked
@@ -219,7 +270,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "The app did not build" }
           Copy-Item target/release/ssl-toolkit-cli.exe $env:CLI
 
-      - name: Open the signing session
+      - name: "🔑 Open the signing session"
         if: env.CAN_SIGN == 'true'
         shell: pwsh
         env:
@@ -228,7 +279,7 @@ jobs:
           CERTUM_CERT_SHA1: ${{ secrets.CERTUM_CERT_SHA1 }}
         run: ./.github/scripts/Connect-SimplySign.ps1
 
-      - name: Sign the programs
+      - name: "🔏 Sign the programs"
         if: env.CAN_SIGN == 'true'
         shell: pwsh
         env:
@@ -236,23 +287,23 @@ jobs:
         run: ./.github/scripts/Sign-Files.ps1 $env:CLI, target/release/ssl-toolkit.exe
 
       # The installer holds the signed app, so it is made after signing.
-      - name: Make the installer
+      - name: "📦 Make the installer"
         shell: pwsh
         run: ./scripts/package-windows.ps1 -Exe target/release/ssl-toolkit.exe -Out $env:MSI
 
-      - name: Sign the installer
+      - name: "🔏 Sign the installer"
         if: env.CAN_SIGN == 'true'
         shell: pwsh
         env:
           CERTUM_CERT_SHA1: ${{ secrets.CERTUM_CERT_SHA1 }}
         run: ./.github/scripts/Sign-Files.ps1 $env:MSI
 
-      - name: Say if it is not signed
+      - name: "⚠️ Say if it is not signed"
         if: env.CAN_SIGN != 'true'
         shell: pwsh
         run: Write-Host "::notice::The Windows files are not signed, because the CERTUM_* secrets are not set. SmartScreen will warn about them."
 
-      - name: Install it, look, and remove it
+      - name: "🔎 Install it, look, and remove it"
         shell: pwsh
         run: |
           $msi = (Resolve-Path $env:MSI).Path
@@ -263,13 +314,15 @@ jobs:
           $out = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/x", "`"$msi`"", "/qn", "/norestart"
           if ($out.ExitCode -ne 0 -or (Test-Path $app)) { throw "The app was not removed" }
 
-      - shell: pwsh
+      - name: "🧮 Add checksums"
+        shell: pwsh
         run: |
           foreach ($file in $env:CLI, $env:MSI) {
             $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
             "$hash  $file" | Out-File -Encoding ascii "$file.sha256"
           }
-      - uses: actions/upload-artifact@v6
+      - name: "⬆️ Keep the files"
+        uses: actions/upload-artifact@v6
         with:
           name: windows
           path: |
@@ -278,24 +331,29 @@ jobs:
           if-no-files-found: error
 
   release:
+    name: "🎉 Publish the release"
     if: github.ref_type == 'tag'
     needs: [linux, linux-desktop, macos, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - name: "⬇️ Collect the files"
+        uses: actions/download-artifact@v8
         with:
           path: release
           merge-multiple: true
-      - run: ls -la release/
-      - uses: softprops/action-gh-release@v3
+      - name: "📋 List them"
+        run: ls -la release/
+      - name: "🎉 Publish"
+        uses: softprops/action-gh-release@v3
         with:
           files: release/*
           fail_on_unmatched_files: true
           generate_release_notes: true
 
   homebrew:
+    name: "🍺 Homebrew"
     needs: release
     uses: ./.github/workflows/update-tap.yml
     with:
@@ -303,8 +361,31 @@ jobs:
     secrets: inherit
 
   winget:
+    name: "📦 winget"
     needs: release
     uses: ./.github/workflows/update-winget.yml
     with:
       release_tag: ${{ github.ref_name }}
     secrets: inherit
+
+  # The website is built by Cloudflare. The address of its deploy hook is all
+  # that is needed to start a build, so it is a secret.
+  website:
+    name: "🌐 Website"
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: "🌐 Build the website again"
+        env:
+          HOOK: ${{ secrets.WEBSITE_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ] || [ "$HOOK" = REPLACE_ME ]; then
+            echo "::warning::The WEBSITE_DEPLOY_HOOK secret is not set, so the website was not built. See docs/releasing.md"
+            exit 0
+          fi
+          answer="$(curl -fsS --retry 3 -X POST "$HOOK")"
+          if [ "$(jq -r .success <<< "$answer")" != true ]; then
+            echo "::error::Cloudflare did not start a build: $(jq -c .errors <<< "$answer")"
+            exit 1
+          fi
+          echo "🌐 Build $(jq -r .result.build_uuid <<< "$answer") has started" >> "$GITHUB_STEP_SUMMARY"
