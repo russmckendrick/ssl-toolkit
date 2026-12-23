@@ -1,7 +1,7 @@
-AAAAAA...............W...................W..W...W....
+.AAAAA...............W...................W..W...W....
 A....................W.....W.............W..W.....W..
-A.BBBBBB...WWWW.WWWW.W.....WWW.WWWW.WWWW.W..W.W.W.WWW
+A.BBBBB....WWWW.WWWW.W.....WWW.WWWW.WWWW.W..W.W.W.WWW
 A......B...W....W....W.....W...W..W.W..W.W..W.W.W.W..
-AAAAAA.B...WWWW.WWWW.W..WW.W...W..W.W..W.W..WW..W.W..
+.AAAAA.B...WWWW.WWWW.W..WW.W...W..W.W..W.W..WW..W.W..
 .......B......W....W.W.....W...W..W.W..W.W..W.W.W.W..
-..BBBBBB...WWWW.WWWW.WW....WWW.WWWW.WWWW.WW.W.W.W.WWW
+..BBBBB....WWWW.WWWW.WW....WWW.WWWW.WWWW.WW.W.W.W.WWW

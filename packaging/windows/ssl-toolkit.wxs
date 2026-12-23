@@ -1,0 +1,33 @@
+<!-- The Windows installer. Built by scripts/package-windows.ps1 with WiX 5. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Never change UpgradeCode: it is how a new version finds the old one. -->
+  <Package Name="ssl-toolkit" Manufacturer="Russ McKendrick" Version="$(Version)"
+           UpgradeCode="b6b5a0c5-7e0b-4b83-9b58-3a4f0a3c9d61" Scope="perMachine" Compressed="yes">
+    <SummaryInformation Description="Check, watch and fix TLS from your desktop" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of ssl-toolkit is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- An advertised shortcut needs an icon whose name ends as the program's does. -->
+    <Icon Id="AppIcon.exe" SourceFile="$(Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />
+    <Property Id="ARPURLINFOABOUT" Value="https://ssl-toolkit.dev" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLDIR" Name="ssl-toolkit" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main">
+      <Component Directory="INSTALLDIR">
+        <File Id="App" Source="$(Exe)" Name="ssl-toolkit.exe" KeyPath="yes">
+          <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="ssl-toolkit"
+                    WorkingDirectory="INSTALLDIR" Icon="AppIcon.exe" Advertise="yes" />
+        </File>
+      </Component>
+      <Component Directory="INSTALLDIR">
+        <File Id="License" Source="$(License)" Name="LICENSE.txt" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

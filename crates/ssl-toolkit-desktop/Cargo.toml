@@ -1,0 +1,46 @@
+[package]
+name = "ssl-toolkit-desktop"
+description = "Check, watch and fix TLS from your desktop"
+# GPUI needs a newer compiler than the command line does.
+rust-version = "1.100"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+
+# The app has the plain name. The command is ssl-toolkit-cli.
+[[bin]]
+name = "ssl-toolkit"
+path = "src/main.rs"
+
+[features]
+# Lets a script click, type and take pictures in debug builds. See docs/desktop.md.
+driver = ["gpui-kit/driver", "ssl-toolkit-core/samples"]
+
+[dependencies]
+ssl-toolkit-core.workspace = true
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+# The same version GPUI uses, to hand it pictures made here
+image = { version = "0.25", default-features = false }
+
+anyhow.workspace = true
+chrono.workspace = true
+dirs = "6"
+hickory-resolver.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Compiles shaders when the app starts, so building needs no full Xcode
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+ssl-toolkit-core = { workspace = true, features = ["samples"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["test-support"] }
+tempfile.workspace = true

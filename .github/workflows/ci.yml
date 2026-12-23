@@ -16,13 +16,43 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
       - name: Formatting and lints
         if: matrix.os == 'ubuntu-latest'
         run: |
-          cargo fmt --check
+          cargo fmt --all --check
           cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # Lints run on every system here, because each has code of its own.
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-desktop-deps
+      - run: cargo clippy -p ssl-toolkit-desktop --all-targets -- -D warnings
+      - run: cargo test -p ssl-toolkit-desktop
+      # Not signed, and thrown away: this is to find packaging mistakes early.
+      - run: cargo build -p ssl-toolkit-desktop
+      - if: runner.os == 'Linux'
+        run: ./scripts/package-linux.sh target/debug/ssl-toolkit ssl-toolkit
+      - if: runner.os == 'macOS'
+        run: |
+          ./scripts/bundle-macos.sh debug
+          ./scripts/package-macos.sh ssl-toolkit.dmg
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Exe target/debug/ssl-toolkit.exe -Out ssl-toolkit.msi

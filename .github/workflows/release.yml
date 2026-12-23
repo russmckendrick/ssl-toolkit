@@ -4,97 +4,307 @@ on:
   push:
     tags:
       - 'v*'
+  # Builds, signs and packages everything, and publishes nothing. The files
+  # are on the run's page.
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# A secret that is missing, or still says REPLACE_ME, counts as not set.
 
 jobs:
-  build:
+  ready:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: The tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Cargo.toml says $version, and the tag is $GITHUB_REF_NAME"
+            exit 1
+          fi
+      # macOS will not open an app that is not signed, so do not publish one.
+      - name: The macOS signing secrets are set
+        if: github.ref_type == 'tag'
+        env:
+          CAN_SIGN: ${{ !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_CERTIFICATE) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_CERTIFICATE_PASSWORD) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.KEYCHAIN_PASSWORD) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_ISSUER) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_KEY) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_PRIVATE_KEY) }}
+        run: |
+          if [ "$CAN_SIGN" != "true" ]; then
+            echo "::error::Add KEYCHAIN_PASSWORD and all the APPLE_* secrets first. See docs/releasing.md"
+            exit 1
+          fi
+
+  linux:
+    needs: ready
     strategy:
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            artifact: ssl-toolkit-linux-amd64
+          - os: ubuntu-latest
+            arch: amd64
             run_tests: true
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            artifact: ssl-toolkit-linux-arm64
-            run_tests: false
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            artifact: ssl-toolkit-darwin-amd64
-            run_tests: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            artifact: ssl-toolkit-darwin-arm64
-            run_tests: false
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            artifact: ssl-toolkit-windows-amd64.exe
+          - os: ubuntu-24.04-arm
+            arch: arm64
             run_tests: false
     runs-on: ${{ matrix.os }}
+    env:
+      ARTIFACT: ssl-toolkit-cli-linux-${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
       - name: Run tests
         if: matrix.run_tests
-        run: cargo test
+        run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: |
+          cp target/release/ssl-toolkit-cli "$ARTIFACT"
+          sha256sum "$ARTIFACT" > "$ARTIFACT.sha256"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.ARTIFACT }}*
+          if-no-files-found: error
 
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+  # Built on the oldest Ubuntu that GitHub has, so that it runs on more systems.
+  linux-desktop:
+    needs: ready
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: amd64
+          - os: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      ARTIFACT: ssl-toolkit-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/linux-desktop-deps
+      - run: cargo build --release --locked -p ssl-toolkit-desktop
+      - run: |
+          ./scripts/package-linux.sh target/release/ssl-toolkit "$ARTIFACT"
+          for file in "$ARTIFACT.deb" "$ARTIFACT.tar.gz"; do
+            sha256sum "$file" > "$file.sha256"
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.ARTIFACT }}.*
+          if-no-files-found: error
 
-      - name: Rename binary (Unix)
-        if: matrix.os != 'windows-latest'
-        run: cp target/${{ matrix.target }}/release/ssl-toolkit ${{ matrix.artifact }}
+  macos:
+    needs: ready
+    runs-on: macos-latest
+    env:
+      DMG: ssl-toolkit-macos-universal.dmg
+      CAN_SIGN: ${{ !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_CERTIFICATE) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_CERTIFICATE_PASSWORD) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.KEYCHAIN_PASSWORD) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_ISSUER) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_KEY) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.APPLE_API_PRIVATE_KEY) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
-      - name: Rename binary (Windows)
-        if: matrix.os == 'windows-latest'
-        run: cp target/${{ matrix.target }}/release/ssl-toolkit.exe ${{ matrix.artifact }}
+      - name: Build the command
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          cp target/aarch64-apple-darwin/release/ssl-toolkit-cli ssl-toolkit-cli-darwin-arm64
+          cp target/x86_64-apple-darwin/release/ssl-toolkit-cli ssl-toolkit-cli-darwin-amd64
 
-      - name: Generate checksum (Unix)
-        if: matrix.os != 'windows-latest'
-        run: shasum -a 256 ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256
+      - name: Open the signing certificate
+        if: env.CAN_SIGN == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          umask 077
+          certificate="$RUNNER_TEMP/certificate.p12"
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$certificate"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$certificate"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain" > /dev/null
 
-      - name: Generate checksum (Windows)
-        if: matrix.os == 'windows-latest'
+          identity="$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application:.*\)".*/\1/p' | head -n 1)"
+          if [ -z "$identity" ]; then
+            echo "::error::APPLE_CERTIFICATE has no Developer ID Application certificate with its private key"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$APPLE_API_PRIVATE_KEY" > "$key"
+          {
+            echo "SIGN_IDENTITY=$identity"
+            echo "APPLE_API_KEY_PATH=$key"
+            echo "APPLE_API_KEY=$APPLE_API_KEY"
+            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+          } >> "$GITHUB_ENV"
+
+      - name: Sign and notarise the command
+        if: env.CAN_SIGN == 'true'
+        run: |
+          for file in ssl-toolkit-cli-darwin-arm64 ssl-toolkit-cli-darwin-amd64; do
+            codesign --force --options runtime --timestamp --identifier dev.ssl-toolkit.cli --sign "$SIGN_IDENTITY" "$file"
+            codesign --verify --strict --verbose=2 "$file"
+          done
+          zip -q "$RUNNER_TEMP/command.zip" ssl-toolkit-cli-darwin-*
+          ./scripts/notarise.sh "$RUNNER_TEMP/command.zip"
+
+      - name: Build the app
+        env:
+          TARGETS: aarch64-apple-darwin x86_64-apple-darwin
+        run: |
+          ./scripts/bundle-macos.sh release
+          ./scripts/package-macos.sh "$DMG"
+
+      - name: Check the disk image as a new Mac would
+        if: env.CAN_SIGN == 'true'
+        run: |
+          xcrun stapler validate "$DMG"
+          mount="$(mktemp -d)"
+          hdiutil attach "$DMG" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount" -quiet || true' EXIT
+          codesign --verify --deep --strict --verbose=2 "$mount/ssl-toolkit.app"
+          xcrun stapler validate "$mount/ssl-toolkit.app"
+          spctl -a -vv -t execute "$mount/ssl-toolkit.app"
+
+      - name: Say if it is not signed
+        if: env.CAN_SIGN != 'true'
+        run: echo "::notice::The macOS files are not signed, because the APPLE_* secrets are not set."
+
+      - run: |
+          for file in ssl-toolkit-cli-darwin-arm64 ssl-toolkit-cli-darwin-amd64 "$DMG"; do
+            shasum -a 256 "$file" > "$file.sha256"
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: macos
+          path: |
+            ssl-toolkit-cli-darwin-*
+            ssl-toolkit-macos-*
+          if-no-files-found: error
+
+  windows:
+    needs: ready
+    runs-on: windows-latest
+    # One SimplySign login at a time: a code works once, so a second login at
+    # the same moment fails, and enough of those lock the account.
+    concurrency:
+      group: certum-simplysign
+      cancel-in-progress: false
+    env:
+      CLI: ssl-toolkit-cli-windows-amd64.exe
+      MSI: ssl-toolkit-windows-amd64.msi
+      CAN_SIGN: ${{ !contains(fromJSON('["", "REPLACE_ME"]'), secrets.CERTUM_USERNAME) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.CERTUM_OTP_URI) && !contains(fromJSON('["", "REPLACE_ME"]'), secrets.CERTUM_CERT_SHA1) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
         shell: pwsh
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 ${{ matrix.artifact }}).Hash.ToLower()
-          "$hash  ${{ matrix.artifact }}" | Out-File -Encoding ascii ${{ matrix.artifact }}.sha256
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "The command did not build" }
+          cargo build --release --locked -p ssl-toolkit-desktop
+          if ($LASTEXITCODE -ne 0) { throw "The app did not build" }
+          Copy-Item target/release/ssl-toolkit-cli.exe $env:CLI
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Open the signing session
+        if: env.CAN_SIGN == 'true'
+        shell: pwsh
+        env:
+          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
+          CERTUM_CERT_SHA1: ${{ secrets.CERTUM_CERT_SHA1 }}
+        run: ./.github/scripts/Connect-SimplySign.ps1
+
+      - name: Sign the programs
+        if: env.CAN_SIGN == 'true'
+        shell: pwsh
+        env:
+          CERTUM_CERT_SHA1: ${{ secrets.CERTUM_CERT_SHA1 }}
+        run: ./.github/scripts/Sign-Files.ps1 $env:CLI, target/release/ssl-toolkit.exe
+
+      # The installer holds the signed app, so it is made after signing.
+      - name: Make the installer
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Exe target/release/ssl-toolkit.exe -Out $env:MSI
+
+      - name: Sign the installer
+        if: env.CAN_SIGN == 'true'
+        shell: pwsh
+        env:
+          CERTUM_CERT_SHA1: ${{ secrets.CERTUM_CERT_SHA1 }}
+        run: ./.github/scripts/Sign-Files.ps1 $env:MSI
+
+      - name: Say if it is not signed
+        if: env.CAN_SIGN != 'true'
+        shell: pwsh
+        run: Write-Host "::notice::The Windows files are not signed, because the CERTUM_* secrets are not set. SmartScreen will warn about them."
+
+      - name: Install it, look, and remove it
+        shell: pwsh
+        run: |
+          $msi = (Resolve-Path $env:MSI).Path
+          $app = "$env:ProgramFiles\ssl-toolkit\ssl-toolkit.exe"
+          $in = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i", "`"$msi`"", "/qn", "/norestart"
+          if ($in.ExitCode -ne 0) { throw "The installer failed with $($in.ExitCode)" }
+          if (-not (Test-Path $app)) { throw "The installer did not install the app" }
+          $out = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/x", "`"$msi`"", "/qn", "/norestart"
+          if ($out.ExitCode -ne 0 -or (Test-Path $app)) { throw "The app was not removed" }
+
+      - shell: pwsh
+        run: |
+          foreach ($file in $env:CLI, $env:MSI) {
+            $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
+            "$hash  $file" | Out-File -Encoding ascii "$file.sha256"
+          }
+      - uses: actions/upload-artifact@v6
         with:
-          name: ${{ matrix.artifact }}
+          name: windows
           path: |
-            ${{ matrix.artifact }}
-            ${{ matrix.artifact }}.sha256
+            ${{ env.CLI }}*
+            ${{ env.MSI }}*
+          if-no-files-found: error
 
   release:
-    needs: build
+    if: github.ref_type == 'tag'
+    needs: [linux, linux-desktop, macos, windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          path: artifacts
-
-      - name: Collect release files
-        run: |
-          mkdir -p release
-          find artifacts -type f -exec cp {} release/ \;
-          ls -la release/
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
+          path: release
+          merge-multiple: true
+      - run: ls -la release/
+      - uses: softprops/action-gh-release@v3
         with:
           files: release/*
-          draft: false
-          prerelease: false
+          fail_on_unmatched_files: true
           generate_release_notes: true
+
+  homebrew:
+    needs: release
+    uses: ./.github/workflows/update-tap.yml
+    with:
+      release_tag: ${{ github.ref_name }}
+    secrets: inherit
+
+  winget:
+    needs: release
+    uses: ./.github/workflows/update-winget.yml
+    with:
+      release_tag: ${{ github.ref_name }}
+    secrets: inherit

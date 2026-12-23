@@ -15,12 +15,12 @@ Thumbs.db
 
 # Generated files
 *.html
-!templates/*.html
+!**/templates/*.html
 
 # Logs
 *.log
 
 # Test output
 *.pem
-!tests/fixtures/*.pem
+!**/tests/fixtures/*.pem
 *.ics
