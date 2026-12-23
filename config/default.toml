@@ -1,4 +1,5 @@
-# SSL-Toolkit Default Configuration
+# ssl-toolkit settings. These are the built-in defaults.
+# Copy this file to change them, and point to it with --config.
 
 # DNS Providers
 [[dns_providers]]
@@ -24,14 +25,13 @@ description = "Cisco OpenDNS"
 # SSL/TLS Settings
 [ssl]
 connect_timeout_secs = 10
-handshake_timeout_secs = 10
-check_legacy_protocols = true
-check_weak_ciphers = true
+scan_budget_secs = 30         # longest a full protocol and cipher scan may take
+check_legacy_protocols = true # try TLS 1.1 and older
 ocsp_timeout_secs = 5
 check_revocation = true
 
 # WHOIS Settings
 [whois]
 timeout_secs = 10
-retry_count = 3
+retry_count = 2
 backoff_base_ms = 1000

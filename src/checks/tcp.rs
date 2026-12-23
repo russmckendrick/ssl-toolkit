@@ -1,9 +1,9 @@
 //! TCP connectivity checker
-//!
-//! Tests TCP connection to a given IP and port.
 
+use crate::tls::handshake::plain_io_error;
 use crate::utils::TcpError;
-use std::net::IpAddr;
+use std::io::ErrorKind;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
@@ -22,35 +22,22 @@ impl TcpChecker {
     ///
     /// Returns the connection time on success, or an error on failure
     pub async fn check(&self, ip: IpAddr, port: u16) -> Result<Duration, TcpError> {
-        let addr = std::net::SocketAddr::new(ip, port);
         let start = Instant::now();
-
-        match tokio::time::timeout(self.timeout, TcpStream::connect(addr)).await {
-            Ok(Ok(_stream)) => Ok(start.elapsed()),
-            Ok(Err(e)) => {
-                let error_str = e.to_string().to_lowercase();
-                if error_str.contains("refused") {
-                    Err(TcpError::ConnectionRefused { ip, port })
-                } else if error_str.contains("unreachable") {
-                    if error_str.contains("network") {
-                        Err(TcpError::NetworkUnreachable)
-                    } else {
-                        Err(TcpError::HostUnreachable { ip })
-                    }
-                } else {
-                    Err(TcpError::ConnectionFailed {
-                        ip,
-                        port,
-                        message: e.to_string(),
-                    })
-                }
-            }
+        let attempt = TcpStream::connect(SocketAddr::new(ip, port));
+        match tokio::time::timeout(self.timeout, attempt).await {
+            Ok(Ok(_)) => Ok(start.elapsed()),
+            Ok(Err(e)) => Err(match e.kind() {
+                ErrorKind::ConnectionRefused => TcpError::ConnectionRefused { ip, port },
+                ErrorKind::HostUnreachable => TcpError::HostUnreachable { ip },
+                ErrorKind::NetworkUnreachable => TcpError::NetworkUnreachable,
+                ErrorKind::TimedOut => TcpError::Timeout { ip, port },
+                _ => TcpError::ConnectionFailed {
+                    ip,
+                    port,
+                    message: plain_io_error(&e),
+                },
+            }),
             Err(_) => Err(TcpError::Timeout { ip, port }),
         }
-    }
-
-    /// Check connectivity and return a simple boolean
-    pub async fn is_reachable(&self, ip: IpAddr, port: u16) -> bool {
-        self.check(ip, port).await.is_ok()
     }
 }

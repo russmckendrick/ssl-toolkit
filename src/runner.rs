@@ -1,802 +1,792 @@
-//! Check orchestration engine
-//!
-//! Extracts the check orchestration logic from the TUI app into a standalone
-//! async engine that can be driven by any frontend (CLI, TUI, etc.).
+//! Run every check on one server, as many at once as their order allows
 
-use crate::checks::{
-    CertificateChecker, DnsChecker, OcspChecker, SslChecker, TcpChecker, WhoisChecker,
-};
+use crate::assess::{self, Assessment, Facts, clients};
+use crate::checks::http::{self, HttpInfo};
+use crate::checks::ocsp::signed_by;
+use crate::checks::whois::WhoisInfo;
+use crate::checks::{CertificateChecker, DnsChecker, OcspChecker, TcpChecker, WhoisChecker};
 use crate::config::Settings;
-use crate::models::{
-    CertComparison, CertificateInfo, CheckStatus, CipherSuite, DetailSection, DnsResult,
-    ReportCard, RevocationCheckMethod, RevocationInfo, RevocationStatus, SslInfo, TestResult,
-    TestStep,
-};
-use anyhow::Result;
+use crate::dns::{self, DnsSecurity, DnssecStatus, security};
+use crate::models::*;
+use crate::tls::handshake::{self, Dialer, Handshake};
+use crate::tls::{ScanEvent, StartTls, scan};
+use chrono::{DateTime, Utc};
+use rustls::RootCertStore;
+use serde::Serialize;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 
-/// Configuration for a check run
-pub struct RunConfig {
-    pub domain: String,
-    pub target_ips: Vec<IpAddr>,
+/// Ports that speak TLS from the first byte but are not websites
+const NOT_WEB: &[u16] = &[
+    465, 563, 636, 853, 989, 990, 992, 993, 994, 995, 3269, 5061, 5223, 5671, 6380, 6697, 8883,
+];
+
+/// The server to check
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Target {
+    pub host: String,
     pub port: u16,
+    /// Go straight to this address instead of asking DNS
+    pub ip: Option<IpAddr>,
+}
+
+impl Target {
+    /// Read what someone typed or pasted: a name, a name and port, or a URL.
+    /// Names in other scripts are turned into their ASCII form.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let bad = || format!("\"{text}\" is not a host name or address");
+        if text.is_empty() || text.contains(char::is_whitespace) {
+            return Err(bad());
+        }
+        let rest = text.split_once("://").map_or(text, |(_, r)| r);
+        let rest = match rest.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => format!("[{ip}]"),
+            Err(_) => rest.to_string(),
+        };
+        let url = reqwest::Url::parse(&format!("https://{rest}")).map_err(|_| bad())?;
+        let host = url.host_str().ok_or_else(bad)?;
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
+        if host.is_empty() {
+            return Err(bad());
+        }
+        Ok(Self {
+            host: host.to_string(),
+            port: url.port().unwrap_or(443),
+            ip: None,
+        })
+    }
+
+    /// The host, with the port when it is not 443
+    pub fn label(&self) -> String {
+        match (self.port, self.host.contains(':')) {
+            (443, _) => self.host.clone(),
+            (p, true) => format!("[{}]:{p}", self.host),
+            (p, false) => format!("{}:{p}", self.host),
+        }
+    }
+}
+
+/// How to check
+#[derive(Clone)]
+pub struct Options {
     pub settings: Settings,
-    pub skip_whois: bool,
+    pub timeout: Duration,
+    pub whois: bool,
+    pub roots: Arc<RootCertStore>,
+    /// Protocol to switch to TLS from. Worked out from the port if not given.
+    pub starttls: Option<StartTls>,
 }
 
-/// Events emitted during check execution
-pub enum CheckEvent {
-    DnsStarted,
-    DnsComplete(Vec<DnsResult>),
-    TcpStarted {
-        ip: IpAddr,
-    },
-    TcpComplete {
-        ip: IpAddr,
-        ms: f64,
-    },
-    SslStarted {
-        ip: IpAddr,
-    },
-    SslComplete {
-        ip: IpAddr,
-    },
-    CertStarted,
-    CertComplete {
-        days: i64,
-    },
-    RevocationStarted,
-    RevocationComplete {
-        status: String,
-    },
-    ComparisonStarted {
-        current: usize,
-        total: usize,
-        ip: IpAddr,
-    },
-    ComparisonComplete,
-    WhoisStarted,
-    WhoisComplete,
-    WhoisSkipped,
-    Error(String),
+/// The steps shown while a scan runs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Stage {
+    Dns,
+    Connect,
+    Handshake,
+    Protocols,
+    Revocation,
+    Http,
+    DnsSecurity,
+    Whois,
 }
 
-/// Complete results from a check run
-pub struct RunResult {
-    pub report: ReportCard,
-    pub ssl_info: Option<SslInfo>,
-    pub cert_info: Option<CertificateInfo>,
-    pub cert_comparison: CertComparison,
-    pub dns_results: Vec<DnsResult>,
+impl Stage {
+    pub const ALL: [Stage; 8] = [
+        Stage::Dns,
+        Stage::Connect,
+        Stage::Handshake,
+        Stage::Protocols,
+        Stage::Revocation,
+        Stage::Http,
+        Stage::DnsSecurity,
+        Stage::Whois,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Dns => "Look up the name",
+            Stage::Connect => "Connect",
+            Stage::Handshake => "Shake hands",
+            Stage::Protocols => "Try every version and cipher",
+            Stage::Revocation => "Check for revocation",
+            Stage::Http => "Read HTTP headers",
+            Stage::DnsSecurity => "Check CAA, DNSSEC and DANE",
+            Stage::Whois => "Look up the registration",
+        }
+    }
 }
 
-/// Run DNS resolution across all providers
-pub async fn resolve_dns(
-    domain: &str,
-    settings: &Settings,
-    on_event: &dyn Fn(CheckEvent),
-) -> Result<Vec<DnsResult>> {
-    on_event(CheckEvent::DnsStarted);
-    let dns_checker = DnsChecker::new(settings.dns_providers.clone());
-    let results = dns_checker.resolve_all(domain).await;
-    on_event(CheckEvent::DnsComplete(results.clone()));
-    Ok(results)
+/// Progress of a scan
+#[derive(Debug, Clone)]
+pub enum Event {
+    Started(Stage),
+    /// A step ended. `None` means it could not be done.
+    Finished(Stage, Option<CheckStatus>, String),
+    Address(IpAddr),
+    Tls(ScanEvent),
+    /// What the first handshake settled on
+    Agreed {
+        protocol: TlsProtocol,
+        suite: u16,
+        group: Option<String>,
+        alpn: Option<String>,
+        certificate_bytes: usize,
+    },
+    /// Names in the certificate chain, leaf first
+    Chain(Vec<String>),
 }
 
-/// Run all checks against a configured target
-pub async fn run_checks(
-    config: RunConfig,
-    dns_results: Vec<DnsResult>,
-    on_event: &dyn Fn(CheckEvent),
-) -> Result<RunResult> {
-    let domain = &config.domain;
-    let ip = config.target_ips[0];
-    let port = config.port;
+pub type Notify = Arc<dyn Fn(Event) + Send + Sync>;
 
-    // TCP Check
-    on_event(CheckEvent::TcpStarted { ip });
-    let tcp_checker = TcpChecker::new(config.settings.ssl.connect_timeout());
-    let tcp_duration = tcp_checker
+/// Everything learned about one server
+#[derive(Debug, Clone, Serialize)]
+pub struct Scan {
+    pub target: Target,
+    pub ip: Option<IpAddr>,
+    pub started: DateTime<Utc>,
+    pub took_ms: f64,
+    pub dns: Vec<DnsResult>,
+    pub connect_ms: Option<f64>,
+    /// Where and why the scan stopped early
+    pub stopped: Option<(Stage, String)>,
+    pub starttls: Option<StartTls>,
+    pub tls: Option<SslInfo>,
+    /// The certificates the server sent, its own first
+    pub chain: Vec<CertificateInfo>,
+    pub http: Option<HttpInfo>,
+    pub http_error: Option<String>,
+    pub dns_security: Option<DnsSecurity>,
+    pub whois: Option<WhoisInfo>,
+    pub whois_error: Option<String>,
+    /// Certificates on the name's other addresses
+    pub comparison: CertComparison,
+    #[serde(skip)]
+    pub facts: Option<Facts>,
+    pub assessment: Option<Assessment>,
+    pub clients: Vec<clients::Outcome>,
+}
+
+impl Scan {
+    fn new(target: Target, options: &Options) -> Self {
+        Self {
+            ip: target.ip.or_else(|| target.host.parse().ok()),
+            starttls: options.starttls.or_else(|| StartTls::for_port(target.port)),
+            target,
+            started: Utc::now(),
+            took_ms: 0.0,
+            dns: Vec::new(),
+            connect_ms: None,
+            stopped: None,
+            tls: None,
+            chain: Vec::new(),
+            http: None,
+            http_error: None,
+            dns_security: None,
+            whois: None,
+            whois_error: None,
+            comparison: CertComparison::new(),
+            facts: None,
+            assessment: None,
+            clients: Vec::new(),
+        }
+    }
+
+    pub fn certificate(&self) -> Option<&CertificateInfo> {
+        self.chain.first()
+    }
+
+    pub fn grade(&self) -> Grade {
+        self.assessment.as_ref().map_or(Grade::F, |a| a.grade)
+    }
+
+    pub fn score(&self) -> u32 {
+        self.assessment.as_ref().map_or(0, |a| a.score)
+    }
+
+    /// The result used for the exit code. Web headers and DNS hardening are
+    /// reported and graded, but do not change it.
+    pub fn status(&self) -> CheckStatus {
+        use assess::Issue::*;
+        let Some(a) = &self.assessment else {
+            return CheckStatus::Fail;
+        };
+        if self.stopped.is_some() || a.grade == Grade::F {
+            return CheckStatus::Fail;
+        }
+        let core = a.problems.iter().filter(|p| {
+            !matches!(
+                p.issue,
+                NoHsts | ShortHsts | NoRedirect | NoCaa | CaaBlocks | DnssecBroken | DaneMismatch
+            )
+        });
+        let mut worst = CheckStatus::Pass;
+        if self.dns.iter().any(|d| !d.is_success()) || self.comparison.has_differences {
+            worst = CheckStatus::Warning;
+        }
+        for p in core {
+            match p.status {
+                CheckStatus::Fail => return CheckStatus::Fail,
+                CheckStatus::Warning => worst = CheckStatus::Warning,
+                CheckStatus::Pass => {}
+            }
+        }
+        worst
+    }
+}
+
+/// Check one server. A crash only spoils this result, not the ones beside it.
+pub async fn run(target: Target, options: Arc<Options>, notify: Notify) -> Scan {
+    let blank = Scan::new(target.clone(), &options);
+    // Dropping the set stops the work, so a check can still be cancelled.
+    let mut work = tokio::task::JoinSet::new();
+    work.spawn(async move { run_here(target, &options, notify).await });
+    match work.join_next().await {
+        Some(Ok(scan)) => scan,
+        _ => Scan {
+            stopped: Some((
+                Stage::Handshake,
+                "this server's answer broke the check, which is a bug in ssl-toolkit".into(),
+            )),
+            ..blank
+        },
+    }
+}
+
+async fn run_here(target: Target, options: &Options, notify: Notify) -> Scan {
+    let started = Instant::now();
+    let mut scan = Scan::new(target, options);
+    let named = scan.target.host.parse::<IpAddr>().is_err() && scan.target.host.contains('.');
+    let host = scan.target.host.clone();
+    let registration = async {
+        if options.whois && named {
+            Some(look_up_registration(&host, options, &notify).await)
+        } else {
+            None
+        }
+    };
+    let (stopped, registration) = tokio::join!(check(&mut scan, options, &notify), registration);
+    match registration {
+        Some(Ok(info)) => scan.whois = Some(info),
+        Some(Err(e)) => scan.whois_error = Some(e),
+        None => {}
+    }
+    if let Err((stage, why)) = stopped {
+        notify(Event::Finished(stage, Some(CheckStatus::Fail), why.clone()));
+        scan.stopped = Some((stage, why));
+    }
+    scan.took_ms = ms(started.elapsed());
+    scan
+}
+
+fn ms(d: Duration) -> f64 {
+    (d.as_secs_f64() * 100_000.0).round() / 100.0
+}
+
+type Stopped = (Stage, String);
+
+async fn check(scan: &mut Scan, options: &Options, notify: &Notify) -> Result<(), Stopped> {
+    let ip = find_address(scan, options, notify).await?;
+    scan.ip = Some(ip);
+    notify(Event::Address(ip));
+    let Target { host, port, .. } = scan.target.clone();
+
+    notify(Event::Started(Stage::Connect));
+    let connected = TcpChecker::new(options.timeout)
         .check(ip, port)
         .await
-        .map_err(|e| anyhow::anyhow!("TCP connection failed: {}", e))?;
-    let tcp_ms = tcp_duration.as_secs_f64() * 1000.0;
-    on_event(CheckEvent::TcpComplete { ip, ms: tcp_ms });
-
-    // SSL Check
-    on_event(CheckEvent::SslStarted { ip });
-    let ssl_checker = SslChecker::new(config.settings.ssl.clone());
-    let ssl_info = ssl_checker
-        .check(domain, ip, port)
-        .await
-        .map_err(|e| anyhow::anyhow!("SSL handshake failed: {}", e))?;
-    on_event(CheckEvent::SslComplete { ip });
-
-    // Certificate Check
-    on_event(CheckEvent::CertStarted);
-    let cert_checker = CertificateChecker::new();
-    let mut cert_info = cert_checker
-        .analyze(&ssl_info.certificate_chain)
-        .map_err(|e| anyhow::anyhow!("Certificate analysis failed: {}", e))?;
-    let days = cert_info.days_until_expiry();
-    on_event(CheckEvent::CertComplete { days });
-
-    // Revocation Check (OCSP)
-    if config.settings.ssl.check_revocation {
-        on_event(CheckEvent::RevocationStarted);
-        let ocsp_checker = OcspChecker::new(config.settings.ssl.ocsp_timeout());
-
-        let issuer_der = if ssl_info.certificate_chain.len() > 1 {
-            Some(&ssl_info.certificate_chain[1])
-        } else {
-            None
-        };
-
-        let revocation_result = if !ssl_info.ocsp_response.is_empty() {
-            // Try stapled OCSP response first
-            if let Some(issuer) = issuer_der {
-                ocsp_checker
-                    .check_stapled(&ssl_info.ocsp_response, &cert_info.raw_der, issuer)
-                    .ok()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let revocation_result = if revocation_result.is_none() {
-            // Fall back to direct OCSP request
-            if let Some(ref responder_url) = cert_info.ocsp_responder_url {
-                if let Some(issuer) = issuer_der {
-                    match ocsp_checker
-                        .check_direct(&cert_info.raw_der, issuer, responder_url)
-                        .await
-                    {
-                        Ok(info) => Some(info),
-                        Err(e) => {
-                            tracing::warn!("OCSP direct check failed: {}", e);
-                            Some(RevocationInfo {
-                                status: RevocationStatus::Unknown {
-                                    reason: format!("OCSP check failed: {}", e),
-                                },
-                                method: RevocationCheckMethod::OcspDirect,
-                                source_url: Some(responder_url.clone()),
-                                stapled: false,
-                                response_issuer: None,
-                                this_update: None,
-                                next_update: None,
-                                crl_entries: None,
-                            })
-                        }
-                    }
-                } else {
-                    Some(RevocationInfo {
-                        status: RevocationStatus::Unknown {
-                            reason: "No issuer certificate in chain".to_string(),
-                        },
-                        method: RevocationCheckMethod::None,
-                        source_url: Some(responder_url.clone()),
-                        stapled: false,
-                        response_issuer: None,
-                        this_update: None,
-                        next_update: None,
-                        crl_entries: None,
-                    })
-                }
-            } else if let Some(crl_url) = cert_info.crl_distribution_points.first() {
-                // No OCSP responder URL — fall back to CRL check
-                match ocsp_checker.check_crl(&cert_info.raw_der, crl_url).await {
-                    Ok(info) => Some(info),
-                    Err(e) => {
-                        tracing::warn!("CRL check failed: {}", e);
-                        Some(RevocationInfo {
-                            status: RevocationStatus::Unknown {
-                                reason: format!("CRL check failed: {}", e),
-                            },
-                            method: RevocationCheckMethod::Crl,
-                            source_url: Some(crl_url.clone()),
-                            stapled: false,
-                            response_issuer: None,
-                            this_update: None,
-                            next_update: None,
-                            crl_entries: None,
-                        })
-                    }
-                }
-            } else {
-                Some(RevocationInfo {
-                    status: RevocationStatus::Unknown {
-                        reason: "No OCSP responder URL or CRL distribution point in certificate"
-                            .to_string(),
-                    },
-                    method: RevocationCheckMethod::None,
-                    source_url: None,
-                    stapled: false,
-                    response_issuer: None,
-                    this_update: None,
-                    next_update: None,
-                    crl_entries: None,
-                })
-            }
-        } else {
-            revocation_result
-        };
-
-        if let Some(ref rev_info) = revocation_result {
-            on_event(CheckEvent::RevocationComplete {
-                status: rev_info.status.to_string(),
-            });
-        }
-        cert_info.revocation = revocation_result;
-    }
-
-    // Build report card
-    let mut report = ReportCard::new(domain.clone(), ip.to_string(), port);
-
-    // DNS Test Result
-    if !dns_results.is_empty() {
-        let successful = dns_results.iter().filter(|r| r.is_success()).count();
-        let total = dns_results.len();
-        let dns_status = if successful == total {
-            CheckStatus::Pass
-        } else if successful > 0 {
-            CheckStatus::Warning
-        } else {
-            CheckStatus::Fail
-        };
-
-        let dns_rows: Vec<Vec<String>> = dns_results
-            .iter()
-            .map(|r| {
-                let status = if r.is_success() {
-                    "✓ OK"
-                } else {
-                    "✗ Failed"
-                };
-                let ips = if r.addresses.is_empty() {
-                    r.error.clone().unwrap_or_else(|| "-".to_string())
-                } else {
-                    r.addresses
-                        .iter()
-                        .map(|ip| ip.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                vec![
-                    r.provider.clone(),
-                    status.to_string(),
-                    ips,
-                    format!("{}ms", r.query_time.as_millis()),
-                ]
-            })
-            .collect();
-
-        let mut dns_test_result = TestResult::new(
-            "DNS Resolution",
-            dns_status,
-            format!("{}/{} providers resolved successfully", successful, total),
-        )
-        .with_detail(DetailSection::table(
-            Some("Provider Results".to_string()),
-            vec![
-                "Provider".to_string(),
-                "Status".to_string(),
-                "IP Addresses".to_string(),
-                "Time".to_string(),
-            ],
-            dns_rows,
-        ));
-
-        for r in &dns_results {
-            if r.is_success() {
-                dns_test_result = dns_test_result.with_step(TestStep::pass(format!(
-                    "{} resolved to {}",
-                    r.provider,
-                    r.addresses
-                        .iter()
-                        .map(|ip| ip.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            } else {
-                dns_test_result = dns_test_result.with_step(TestStep::fail(
-                    format!("{} resolution failed", r.provider),
-                    r.error
-                        .clone()
-                        .unwrap_or_else(|| "Unknown error".to_string()),
-                ));
-            }
-        }
-
-        report.dns_result = Some(dns_test_result);
-    }
-
-    // TCP Test Result
-    report.tcp_result = Some(
-        TestResult::new(
-            "TCP Connectivity",
-            CheckStatus::Pass,
-            format!("Connection to {}:{} successful ({:.1}ms)", ip, port, tcp_ms),
-        )
-        .with_detail(DetailSection::key_value(
-            Some("Connection Details".to_string()),
-            vec![
-                ("Target IP".to_string(), ip.to_string()),
-                ("Port".to_string(), port.to_string()),
-                ("Status".to_string(), "Connected".to_string()),
-                ("Latency".to_string(), format!("{:.1}ms", tcp_ms)),
-            ],
-        ))
-        .with_step(TestStep::pass(format!(
-            "TCP connection to {}:{} established",
-            ip, port
-        ))),
-    );
-
-    // SSL Test Result
-    let ssl_status = if ssl_info.protocol.is_secure() {
-        CheckStatus::Pass
-    } else if ssl_info.protocol.is_deprecated() {
-        CheckStatus::Warning
-    } else {
-        CheckStatus::Fail
-    };
-
-    let cipher = CipherSuite::from_name(&ssl_info.cipher_suite);
-
-    let mut ssl_test_result = TestResult::new(
-        "SSL/TLS Protocol",
-        ssl_status,
-        format!(
-            "Protocol: {}, Cipher: {}",
-            ssl_info.protocol, ssl_info.cipher_suite
-        ),
-    )
-    .with_detail(DetailSection::key_value(
-        Some("Protocol Information".to_string()),
-        vec![
-            ("Protocol".to_string(), ssl_info.protocol.to_string()),
-            ("Cipher Suite".to_string(), ssl_info.cipher_suite.clone()),
-            ("Key Exchange".to_string(), cipher.key_exchange.clone()),
-            ("Authentication".to_string(), cipher.authentication.clone()),
-            ("Encryption".to_string(), cipher.encryption.clone()),
-            ("MAC".to_string(), cipher.mac.clone()),
-            (
-                "Secure Renegotiation".to_string(),
-                if ssl_info.secure_renegotiation {
-                    "Supported".to_string()
-                } else {
-                    "Not Supported".to_string()
-                },
-            ),
-            (
-                "OCSP Stapling".to_string(),
-                if ssl_info.ocsp_stapling {
-                    "Supported".to_string()
-                } else {
-                    "Not Supported".to_string()
-                },
-            ),
-        ],
-    ))
-    .with_step(TestStep::pass("TLS handshake completed successfully"));
-
-    if ssl_info.protocol.is_secure() {
-        ssl_test_result = ssl_test_result.with_step(TestStep::pass(format!(
-            "{} is a secure protocol",
-            ssl_info.protocol
-        )));
-    } else {
-        ssl_test_result = ssl_test_result.with_step(TestStep::warning(
-            format!("{} is deprecated", ssl_info.protocol),
-            "Consider upgrading to TLS 1.2 or TLS 1.3",
-        ));
-    }
-
-    if cipher.is_secure && !cipher.has_weakness {
-        ssl_test_result = ssl_test_result.with_step(TestStep::pass("Cipher suite is secure"));
-    } else if cipher.has_weakness {
-        ssl_test_result = ssl_test_result.with_step(TestStep::warning(
-            "Cipher suite has known weaknesses",
-            "Consider using a more modern cipher suite",
-        ));
-    }
-
-    if ssl_status == CheckStatus::Warning {
-        ssl_test_result = ssl_test_result.with_recommendation(
-            "Consider upgrading to TLS 1.2 or TLS 1.3 for improved security".to_string(),
-        );
-    }
-
-    report.ssl_result = Some(ssl_test_result);
-
-    // Certificate Test Result
-    let hostname_valid = cert_info.matches_hostname(domain);
-    let is_revoked = matches!(
-        cert_info.revocation,
-        Some(RevocationInfo {
-            status: RevocationStatus::Revoked { .. },
-            ..
-        })
-    );
-    let cert_status = if days < 0 || !hostname_valid || is_revoked {
-        CheckStatus::Fail
-    } else if days <= 30 || cert_info.is_self_signed || !ssl_info.trust_verified {
-        CheckStatus::Warning
-    } else {
-        CheckStatus::Pass
-    };
-
-    let cert_chain = cert_checker
-        .parse_chain(&ssl_info.certificate_chain)
-        .unwrap_or_default();
-
-    let mut cert_test_result = TestResult::new(
-        "Certificate Validity",
-        cert_status,
-        if days < 0 {
-            format!("Certificate EXPIRED {} days ago", -days)
-        } else {
-            format!("Certificate valid for {} days", days)
-        },
-    )
-    .with_detail(DetailSection::key_value(
-        Some("Certificate Information".to_string()),
-        vec![
-            ("Subject".to_string(), cert_info.subject.clone()),
-            ("Issuer".to_string(), cert_info.issuer.clone()),
-            ("Serial Number".to_string(), cert_info.serial.clone()),
-            (
-                "Valid From".to_string(),
-                cert_info
-                    .not_before
-                    .format("%Y-%m-%d %H:%M:%S UTC")
-                    .to_string(),
-            ),
-            (
-                "Valid Until".to_string(),
-                cert_info
-                    .not_after
-                    .format("%Y-%m-%d %H:%M:%S UTC")
-                    .to_string(),
-            ),
-            (
-                "Public Key".to_string(),
-                format!(
-                    "{} ({} bits)",
-                    cert_info.public_key_algorithm, cert_info.public_key_size
-                ),
-            ),
-            (
-                "Signature Algorithm".to_string(),
-                cert_info.signature_algorithm.clone(),
-            ),
-            (
-                "Thumbprint (SHA-256)".to_string(),
-                cert_info.thumbprint.clone(),
-            ),
-        ],
+        .map_err(|e| (Stage::Connect, e.to_string()))?;
+    scan.connect_ms = Some(ms(connected));
+    notify(Event::Finished(
+        Stage::Connect,
+        Some(CheckStatus::Pass),
+        format!("{} in {:.0} ms", ip, ms(connected)),
     ));
 
-    if !cert_info.san.is_empty() {
-        cert_test_result = cert_test_result.with_detail(DetailSection::list(
-            Some("Subject Alternative Names".to_string()),
-            cert_info.san.clone(),
-        ));
-    }
-
-    if !cert_chain.is_empty() {
-        cert_test_result =
-            cert_test_result.with_detail(DetailSection::certificate_chain(cert_chain));
-    }
-
-    if cert_info.is_time_valid() {
-        cert_test_result =
-            cert_test_result.with_step(TestStep::pass("Certificate is within validity period"));
-    } else if cert_info.is_expired() {
-        cert_test_result = cert_test_result.with_step(TestStep::fail(
-            "Certificate has expired",
-            format!("Expired on {}", cert_info.not_after.format("%Y-%m-%d")),
-        ));
-    } else {
-        cert_test_result = cert_test_result.with_step(TestStep::fail(
-            "Certificate is not yet valid",
-            format!("Valid from {}", cert_info.not_before.format("%Y-%m-%d")),
-        ));
-    }
-
-    if cert_info.matches_hostname(domain) {
-        cert_test_result = cert_test_result.with_step(TestStep::pass(format!(
-            "Certificate is valid for hostname '{}'",
-            domain
-        )));
-    } else {
-        cert_test_result = cert_test_result.with_step(TestStep::fail(
-            "Certificate hostname mismatch",
-            format!("Certificate is not valid for '{}'", domain),
-        ));
-    }
-
-    if cert_info.is_self_signed {
-        cert_test_result = cert_test_result.with_step(TestStep::warning(
-            "Certificate is self-signed",
-            "Self-signed certificates are not trusted by browsers",
-        ));
-        cert_test_result = cert_test_result.with_recommendation(
-            "Replace self-signed certificate with one from a trusted CA".to_string(),
-        );
-    } else if !ssl_info.trust_verified {
-        cert_test_result = cert_test_result.with_step(TestStep::warning(
-            "Certificate chain is not trusted",
-            "The certificate could not be verified against known root CAs",
-        ));
-        cert_test_result = cert_test_result.with_recommendation(
-            "Ensure the certificate chain includes all intermediate certificates from a trusted CA"
-                .to_string(),
-        );
-    }
-
-    // Revocation status
-    if let Some(ref rev_info) = cert_info.revocation {
-        cert_test_result = cert_test_result.with_detail(DetailSection::key_value(
-            Some("Revocation Status".to_string()),
-            {
-                let mut pairs = vec![
-                    ("Status".to_string(), rev_info.status.to_string()),
-                    ("Check Method".to_string(), rev_info.method.to_string()),
-                ];
-                if let Some(ref url) = rev_info.source_url {
-                    let label = match rev_info.method {
-                        RevocationCheckMethod::OcspStapled | RevocationCheckMethod::OcspDirect => {
-                            "OCSP Responder"
-                        }
-                        RevocationCheckMethod::Crl => "CRL URL",
-                        RevocationCheckMethod::None => "Source",
-                    };
-                    pairs.push((label.to_string(), url.clone()));
-                }
-                if rev_info.stapled {
-                    pairs.push(("OCSP Stapling".to_string(), "Yes".to_string()));
-                }
-                if let Some(ref issuer) = rev_info.response_issuer {
-                    pairs.push(("Issued By".to_string(), issuer.clone()));
-                }
-                if let Some(ref this_update) = rev_info.this_update {
-                    pairs.push(("Last Updated".to_string(), this_update.clone()));
-                }
-                if let Some(ref next_update) = rev_info.next_update {
-                    pairs.push(("Next Update".to_string(), next_update.clone()));
-                }
-                if let Some(entries) = rev_info.crl_entries {
-                    pairs.push(("Revoked Certs in CRL".to_string(), entries.to_string()));
-                }
-                pairs
-            },
-        ));
-
-        match &rev_info.status {
-            RevocationStatus::Good => {
-                cert_test_result =
-                    cert_test_result.with_step(TestStep::pass("Certificate is not revoked"));
-            }
-            RevocationStatus::Revoked {
-                revocation_date,
-                reason,
-            } => {
-                let detail = match (revocation_date, reason) {
-                    (Some(date), Some(r)) => format!("Revoked on {} ({})", date, r),
-                    (Some(date), None) => format!("Revoked on {}", date),
-                    (None, Some(r)) => format!("Revoked ({})", r),
-                    (None, None) => "Certificate has been revoked".to_string(),
-                };
-                cert_test_result =
-                    cert_test_result.with_step(TestStep::fail("Certificate is revoked", detail));
-                cert_test_result = cert_test_result.with_recommendation(
-                    "Certificate has been revoked by its CA - replace immediately".to_string(),
-                );
-            }
-            RevocationStatus::Unknown { reason } => {
-                cert_test_result = cert_test_result.with_step(TestStep::warning(
-                    "Revocation status unknown",
-                    reason.clone(),
-                ));
-            }
-        }
-
-        if !ssl_info.ocsp_stapling {
-            cert_test_result = cert_test_result.with_recommendation(
-                "Enable OCSP stapling for faster revocation checks".to_string(),
-            );
+    notify(Event::Started(Stage::Handshake));
+    let mut dialer = Dialer::new(&host, ip, port, scan.starttls, options.timeout);
+    let hello = match handshake::handshake(&dialer).await {
+        Ok(h) => h,
+        // One lost packet should not fail a whole scan.
+        Err(_) => handshake::handshake(&dialer)
+            .await
+            .map_err(|e| (Stage::Handshake, e.to_string()))?,
+    };
+    let checker = CertificateChecker::new();
+    let mut chain = Vec::new();
+    for der in &hello.chain {
+        match checker.parse_certificate(der) {
+            Ok(c) => chain.push(c),
+            Err(e) if chain.is_empty() => return Err((Stage::Handshake, e.to_string())),
+            Err(e) => tracing::debug!("skipping an unreadable certificate: {e}"),
         }
     }
+    let Some(leaf) = chain.first().cloned() else {
+        return Err((Stage::Handshake, "the server sent no certificate".into()));
+    };
+    notify(Event::Agreed {
+        protocol: hello.protocol,
+        suite: hello.cipher_suite,
+        group: hello.group.clone(),
+        alpn: hello.alpn.clone(),
+        certificate_bytes: hello.chain.iter().map(Vec::len).sum(),
+    });
+    notify(Event::Chain(chain.iter().map(|c| c.subject_cn()).collect()));
+    notify(Event::Finished(
+        Stage::Handshake,
+        Some(CheckStatus::Pass),
+        format!(
+            "{} with {}",
+            hello.protocol,
+            CipherSuite::from_id(hello.cipher_suite).short_name()
+        ),
+    ));
 
-    if (0..=30).contains(&days) {
-        cert_test_result = cert_test_result.with_recommendation(format!(
-            "Certificate expires in {} days - plan renewal",
-            days
+    // The rest do not depend on each other.
+    dialer.deadline =
+        Some(Instant::now() + Duration::from_secs(options.settings.ssl.scan_budget_secs));
+    let web = scan.starttls.is_none() && !NOT_WEB.contains(&port);
+    let others: Vec<IpAddr> = scan
+        .dns
+        .iter()
+        .flat_map(|d| d.addresses.iter().copied())
+        .filter(|a| *a != ip)
+        .collect();
+    let (outcome, trusted, http, dns_security, comparison) = tokio::join!(
+        try_everything(&dialer, &hello, options, notify),
+        judge_certificate(&hello, &leaf, options, notify),
+        read_headers(web, &hello, &dialer, notify),
+        check_dns_security(&hello, &leaf, &dialer, notify),
+        compare_addresses(&dialer, &leaf, others),
+    );
+    let (trust, revocation) = trusted;
+    chain[0].revocation = revocation;
+    let tls = describe(&dialer, hello, outcome, trust);
+
+    (scan.http, scan.http_error) = http;
+    scan.dns_security = dns_security;
+    scan.comparison = comparison;
+    let facts = Facts::new(
+        &host,
+        &tls,
+        &chain[0],
+        scan.http.as_ref(),
+        scan.dns_security.as_ref(),
+    );
+    scan.clients = clients::simulate(&facts.suites);
+    scan.assessment = Some(assess::assess(&facts));
+    scan.facts = Some(facts);
+    scan.tls = Some(tls);
+    scan.chain = chain;
+    Ok(())
+}
+
+async fn find_address(
+    scan: &mut Scan,
+    options: &Options,
+    notify: &Notify,
+) -> Result<IpAddr, Stopped> {
+    if let Some(ip) = scan.ip {
+        notify(Event::Finished(
+            Stage::Dns,
+            None,
+            "Skipped, using the address given".into(),
         ));
-    } else if days < 0 {
-        cert_test_result = cert_test_result
-            .with_recommendation("Certificate has expired - renew immediately".to_string());
+        return Ok(ip);
     }
+    notify(Event::Started(Stage::Dns));
+    scan.dns = DnsChecker::new(options.settings.dns_providers.clone())
+        .with_timeout(options.timeout.min(Duration::from_secs(5)))
+        .resolve_all(&scan.target.host)
+        .await;
+    let good = scan.dns.iter().filter(|d| d.is_success()).count();
+    // This computer's own answer first, as that is where a browser would go.
+    let Some(ip) = scan.dns.iter().find_map(|d| d.first_address()) else {
+        let why = scan.dns.iter().find_map(|d| d.error.clone());
+        return Err((Stage::Dns, why.unwrap_or_else(|| "no address found".into())));
+    };
+    let all = good == scan.dns.len();
+    notify(Event::Finished(
+        Stage::Dns,
+        Some(if all {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Warning
+        }),
+        format!("{good} of {} resolvers answered", scan.dns.len()),
+    ));
+    Ok(ip)
+}
 
-    report.certificate_result = Some(cert_test_result);
+async fn try_everything(
+    dialer: &Dialer,
+    hello: &Handshake,
+    options: &Options,
+    notify: &Notify,
+) -> scan::ScanOutcome {
+    notify(Event::Started(Stage::Protocols));
+    let relay = |e| notify(Event::Tls(e));
+    let out = scan::scan(
+        dialer,
+        (hello.protocol, hello.cipher_suite),
+        options.settings.ssl.check_legacy_protocols,
+        &relay,
+    )
+    .await;
+    let old = out.versions.iter().any(|v| v.is_deprecated());
+    notify(Event::Finished(
+        Stage::Protocols,
+        Some(if old || !out.complete {
+            CheckStatus::Warning
+        } else {
+            CheckStatus::Pass
+        }),
+        format!(
+            "{} versions, {} ciphers{}",
+            out.versions.len(),
+            out.suites.len(),
+            if out.complete {
+                ""
+            } else {
+                " (cut short by the server)"
+            }
+        ),
+    ));
+    out
+}
 
-    // WHOIS Lookup
-    if !config.skip_whois {
-        on_event(CheckEvent::WhoisStarted);
-        let whois_settings = &config.settings.whois;
-        let whois_checker = WhoisChecker::new(
-            std::time::Duration::from_secs(whois_settings.timeout_secs),
-            whois_settings.retry_count,
-            std::time::Duration::from_millis(whois_settings.backoff_base_ms),
-        );
+/// The certificate that signed the first one, wherever it is in the chain
+fn issuer_of(chain: &[Vec<u8>]) -> Option<&Vec<u8>> {
+    let (leaf, rest) = chain.split_first()?;
+    rest.iter().find(|c| signed_by(leaf, c))
+}
 
-        match whois_checker.lookup(domain).await {
-            Ok(whois_info) => {
-                let mut whois_pairs = Vec::new();
+async fn judge_certificate(
+    hello: &Handshake,
+    leaf: &CertificateInfo,
+    options: &Options,
+    notify: &Notify,
+) -> (TrustStatus, Option<RevocationInfo>) {
+    notify(Event::Started(Stage::Revocation));
+    let settings = &options.settings.ssl;
+    let checker = OcspChecker::new(Duration::from_secs(settings.ocsp_timeout_secs.max(1)));
+    let mut trust = handshake::judge_trust(&hello.chain, None, &options.roots);
+    // If the server left out an intermediate, fetch it the way a browser would.
+    let mut fetched = None;
+    if matches!(trust, TrustStatus::UnknownIssuer | TrustStatus::Invalid(_))
+        && issuer_of(&hello.chain).is_none()
+        && let Some(url) = &leaf.issuer_url
+    {
+        fetched = checker.fetch_issuer(url).await.ok();
+        trust = handshake::judge_trust(&hello.chain, fetched.as_deref(), &options.roots);
+    }
+    if !settings.check_revocation {
+        notify(Event::Finished(
+            Stage::Revocation,
+            None,
+            "Turned off in settings".into(),
+        ));
+        return (trust, None);
+    }
+    let fetched = fetched.filter(|f| signed_by(&leaf.raw_der, f));
+    let issuer = issuer_of(&hello.chain).or(fetched.as_ref());
+    let info = revocation(&checker, hello, leaf, issuer).await;
+    let status = match info.status {
+        RevocationStatus::Good => Some(CheckStatus::Pass),
+        RevocationStatus::Revoked { .. } => Some(CheckStatus::Fail),
+        RevocationStatus::Unknown { .. } => None,
+    };
+    notify(Event::Finished(
+        Stage::Revocation,
+        status,
+        info.status.to_string(),
+    ));
+    (trust, Some(info))
+}
 
-                if let Some(ref registrar) = whois_info.registrar {
-                    whois_pairs.push(("Registrar".to_string(), registrar.clone()));
-                }
-                if let Some(ref created) = whois_info.created {
-                    whois_pairs.push(("Created".to_string(), created.clone()));
-                }
-                if let Some(ref expires) = whois_info.expires {
-                    whois_pairs.push(("Expires".to_string(), expires.clone()));
-                }
-                if let Some(ref updated) = whois_info.updated {
-                    whois_pairs.push(("Updated".to_string(), updated.clone()));
-                }
-                if !whois_info.nameservers.is_empty() {
-                    whois_pairs
-                        .push(("Nameservers".to_string(), whois_info.nameservers.join(", ")));
-                }
-                if !whois_info.status.is_empty() {
-                    // Clean status strings - take just the status name before any URL
-                    let clean_statuses: Vec<String> = whois_info
-                        .status
-                        .iter()
-                        .map(|s| s.split_whitespace().next().unwrap_or(s).to_string())
-                        .collect();
-                    whois_pairs.push(("Status".to_string(), clean_statuses.join(", ")));
-                }
+async fn revocation(
+    checker: &OcspChecker,
+    hello: &Handshake,
+    leaf: &CertificateInfo,
+    issuer: Option<&Vec<u8>>,
+) -> RevocationInfo {
+    let none = |why: &str| RevocationInfo::unknown(RevocationCheckMethod::None, None, why);
+    if leaf.is_self_signed {
+        return none("self-signed certificates cannot be revoked");
+    }
+    let Some(issuer) = issuer else {
+        return none("the issuer's certificate is missing");
+    };
+    let mut last = None;
+    if !hello.ocsp_response.is_empty() {
+        match checker.check_stapled(&hello.ocsp_response, &leaf.raw_der, issuer) {
+            Ok(info) => return info,
+            Err(e) => last = Some((RevocationCheckMethod::OcspStapled, None, e)),
+        }
+    }
+    if let Some(url) = &leaf.ocsp_responder_url {
+        match checker.check_direct(&leaf.raw_der, issuer, url).await {
+            Ok(info) => return info,
+            Err(e) => last = Some((RevocationCheckMethod::OcspDirect, Some(url.clone()), e)),
+        }
+    }
+    for url in leaf
+        .crl_distribution_points
+        .iter()
+        .filter(|u| u.starts_with("http"))
+        .take(2)
+    {
+        match checker.check_crl(&leaf.raw_der, issuer, url).await {
+            Ok(info) => return info,
+            Err(e) => last = Some((RevocationCheckMethod::Crl, Some(url.clone()), e)),
+        }
+    }
+    match last {
+        Some((method, url, e)) => RevocationInfo::unknown(method, url, e.to_string()),
+        None => none("the certificate does not say where to check"),
+    }
+}
 
-                let has_data = whois_info.registrar.is_some()
-                    || whois_info.expires.is_some()
-                    || whois_info.created.is_some()
-                    || !whois_info.nameservers.is_empty();
-
-                let whois_status = if has_data {
+async fn read_headers(
+    web: bool,
+    hello: &Handshake,
+    dialer: &Dialer,
+    notify: &Notify,
+) -> (Option<HttpInfo>, Option<String>) {
+    if !web {
+        notify(Event::Finished(Stage::Http, None, "Not a website".into()));
+        return (None, None);
+    }
+    notify(Event::Started(Stage::Http));
+    let http2 = hello.alpn.as_deref() == Some("h2");
+    match http::check(&dialer.host, dialer.ip, dialer.port, http2, dialer.timeout).await {
+        Ok(info) => {
+            let good = info.hsts.is_some();
+            notify(Event::Finished(
+                Stage::Http,
+                Some(if good {
                     CheckStatus::Pass
                 } else {
                     CheckStatus::Warning
-                };
-
-                let summary = if let Some(ref registrar) = whois_info.registrar {
-                    format!("Registered via {}", registrar)
-                } else if has_data {
-                    "WHOIS data retrieved".to_string()
-                } else {
-                    "WHOIS data retrieved (limited info)".to_string()
-                };
-
-                let mut whois_test_result = TestResult::new("WHOIS Lookup", whois_status, summary);
-
-                if !whois_pairs.is_empty() {
-                    whois_test_result = whois_test_result.with_detail(DetailSection::key_value(
-                        Some("Domain Registration".to_string()),
-                        whois_pairs,
-                    ));
-                }
-
-                whois_test_result =
-                    whois_test_result.with_step(TestStep::pass("WHOIS query completed"));
-
-                if let Some(ref registrar) = whois_info.registrar {
-                    whois_test_result = whois_test_result.with_step(TestStep::pass(format!(
-                        "Domain registered with {}",
-                        registrar
-                    )));
-                }
-
-                if let Some(ref expires) = whois_info.expires {
-                    whois_test_result = whois_test_result.with_step(TestStep::pass(format!(
-                        "Domain registration expires: {}",
-                        expires
-                    )));
-                }
-
-                report.whois_result = Some(whois_test_result);
-                on_event(CheckEvent::WhoisComplete);
-            }
-            Err(e) => {
-                let whois_test_result = TestResult::new(
-                    "WHOIS Lookup",
-                    CheckStatus::Warning,
-                    format!("WHOIS lookup failed: {}", e),
-                )
-                .with_step(TestStep::warning("WHOIS query failed", e.to_string()));
-
-                report.whois_result = Some(whois_test_result);
-                on_event(CheckEvent::WhoisComplete);
-            }
+                }),
+                format!(
+                    "HTTP {}, {}",
+                    info.status,
+                    if good { "HSTS on" } else { "no HSTS" }
+                ),
+            ));
+            (Some(info), None)
         }
+        Err(e) => {
+            tracing::debug!("HTTP check failed: {e:#}");
+            let why = "The server did not answer an HTTP request".to_string();
+            notify(Event::Finished(Stage::Http, None, why.clone()));
+            (None, Some(why))
+        }
+    }
+}
+
+async fn check_dns_security(
+    hello: &Handshake,
+    leaf: &CertificateInfo,
+    dialer: &Dialer,
+    notify: &Notify,
+) -> Option<DnsSecurity> {
+    if dialer.host.parse::<IpAddr>().is_ok() || !dialer.host.contains('.') {
+        notify(Event::Finished(
+            Stage::DnsSecurity,
+            None,
+            "Needs a public name".into(),
+        ));
+        return None;
+    }
+    notify(Event::Started(Stage::DnsSecurity));
+    let timeout = dialer.timeout.min(Duration::from_secs(4));
+    let validating = [IpAddr::from([1, 1, 1, 1]), IpAddr::from([8, 8, 8, 8])];
+    let found = security::check(
+        &dns::Client::system(timeout),
+        &validating,
+        &dialer.host,
+        dialer.port,
+        &leaf.issuer_org(),
+        &hello.chain,
+    )
+    .await;
+    let status = match found.dnssec {
+        DnssecStatus::Broken | DnssecStatus::NotLinked => CheckStatus::Warning,
+        _ => CheckStatus::Pass,
+    };
+    let caa = if found.caa.is_some() {
+        "CAA set"
     } else {
-        on_event(CheckEvent::WhoisSkipped);
+        "no CAA"
+    };
+    let dnssec = if found.dnssec == DnssecStatus::Valid {
+        "DNSSEC valid"
+    } else {
+        "no DNSSEC"
+    };
+    let note = match status {
+        CheckStatus::Pass => format!("{caa}, {dnssec}"),
+        _ => found.dnssec.describe().to_string(),
+    };
+    notify(Event::Finished(Stage::DnsSecurity, Some(status), note));
+    Some(found)
+}
+
+/// Fetch the certificate from the name's other addresses, to spot one that
+/// was missed when it was last replaced
+async fn compare_addresses(
+    dialer: &Dialer,
+    leaf: &CertificateInfo,
+    others: Vec<IpAddr>,
+) -> CertComparison {
+    let mut out = CertComparison::new();
+    out.set_reference(dialer.ip, leaf);
+    let mut tasks = JoinSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for ip in others.into_iter().filter(|ip| seen.insert(*ip)).take(8) {
+        let d = Dialer::new(
+            &dialer.host,
+            ip,
+            dialer.port,
+            dialer.starttls,
+            dialer.timeout,
+        );
+        tasks.spawn(async move { (ip, handshake::handshake(&d).await) });
     }
-
-    report.calculate_grade();
-
-    // Certificate comparison across all IPs
-    let mut cert_comparison = CertComparison::new();
-    cert_comparison.set_reference(
-        ip,
-        cert_info.thumbprint.clone(),
-        cert_info.subject.clone(),
-        cert_info.issuer.clone(),
-        cert_info.days_until_expiry(),
-        cert_info.serial.clone(),
-    );
-
-    let other_ips: Vec<IpAddr> = config
-        .target_ips
-        .iter()
-        .filter(|&&other_ip| other_ip != ip)
-        .copied()
-        .collect();
-
-    if !other_ips.is_empty() {
-        for (idx, other_ip) in other_ips.iter().enumerate() {
-            on_event(CheckEvent::ComparisonStarted {
-                current: idx + 1,
-                total: other_ips.len(),
-                ip: *other_ip,
-            });
-
-            let ssl_checker = SslChecker::new(config.settings.ssl.clone());
-            match ssl_checker.check(domain, *other_ip, port).await {
-                Ok(other_ssl_info) => {
-                    let cert_checker = CertificateChecker::new();
-                    match cert_checker.analyze(&other_ssl_info.certificate_chain) {
-                        Ok(other_cert_info) => {
-                            let entry = cert_comparison.compare_with_reference(
-                                *other_ip,
-                                &other_cert_info.thumbprint,
-                                &other_cert_info.subject,
-                                &other_cert_info.issuer,
-                                other_cert_info.days_until_expiry(),
-                                &other_cert_info.serial,
-                            );
-                            cert_comparison.add_entry(entry);
-                        }
-                        Err(e) => {
-                            cert_comparison.add_entry(CertComparison::error_entry(
-                                *other_ip,
-                                format!("Certificate analysis failed: {}", e),
-                            ));
-                        }
-                    }
-                }
-                Err(e) => {
-                    cert_comparison.add_entry(CertComparison::error_entry(
-                        *other_ip,
-                        format!("SSL handshake failed: {}", e),
-                    ));
-                }
-            }
+    let mut results = tasks.join_all().await;
+    results.sort_by_key(|r| r.0);
+    // Many networks have no IPv6. That is not the server's fault, so say nothing.
+    let ipv6 = results.iter().any(|(ip, r)| ip.is_ipv6() && r.is_ok());
+    for (ip, result) in results {
+        let cert = result.map_err(|e| e.to_string()).and_then(|h| {
+            let der = h.chain.first().ok_or("no certificate")?;
+            CertificateChecker::new()
+                .parse_certificate(der)
+                .map_err(|e| e.to_string())
+        });
+        match cert {
+            Ok(c) => out.compare(ip, &c),
+            Err(_) if ip.is_ipv6() && !ipv6 => {}
+            Err(e) => out.add_error(ip, e),
         }
     }
+    out.generate_summary();
+    out
+}
 
-    cert_comparison.generate_summary();
-    on_event(CheckEvent::ComparisonComplete);
+async fn look_up_registration(
+    host: &str,
+    options: &Options,
+    notify: &Notify,
+) -> Result<WhoisInfo, String> {
+    notify(Event::Started(Stage::Whois));
+    let s = &options.settings.whois;
+    let checker = WhoisChecker::new(
+        Duration::from_secs(s.timeout_secs.max(1)),
+        s.retry_count,
+        Duration::from_millis(s.backoff_base_ms),
+    );
+    match checker.lookup(host).await {
+        Ok(info) => {
+            let soon = info.days_until_expiry().is_some_and(|d| d < 30);
+            let note = match (info.days_until_expiry(), &info.registrar) {
+                (Some(d), _) => format!("Registered for {d} more days"),
+                (None, Some(r)) => format!("Registered with {r}"),
+                (None, None) => "No registrar listed".into(),
+            };
+            let status = if soon {
+                CheckStatus::Warning
+            } else {
+                CheckStatus::Pass
+            };
+            notify(Event::Finished(Stage::Whois, Some(status), note));
+            Ok(info)
+        }
+        Err(e) => {
+            notify(Event::Finished(Stage::Whois, None, "No answer".into()));
+            Err(e.to_string())
+        }
+    }
+}
 
-    Ok(RunResult {
-        report,
-        ssl_info: Some(ssl_info),
-        cert_info: Some(cert_info),
-        cert_comparison,
-        dns_results,
-    })
+fn describe(
+    dialer: &Dialer,
+    hello: Handshake,
+    scan: scan::ScanOutcome,
+    trust: TrustStatus,
+) -> SslInfo {
+    let mut versions = scan.versions;
+    if !versions.contains(&hello.protocol) {
+        versions.push(hello.protocol);
+    }
+    let mut suites = scan.suites;
+    if !suites.iter().any(|s| s.id == hello.cipher_suite) {
+        let mut suite = CipherSuite::from_id(hello.cipher_suite);
+        suite.versions.push(hello.protocol);
+        suites.push(suite);
+    }
+    SslInfo {
+        ip: dialer.ip,
+        port: dialer.port,
+        protocol: hello.protocol,
+        cipher_suite: CipherSuite::from_id(hello.cipher_suite).name,
+        negotiated_group: hello.group,
+        alpn: hello.alpn,
+        supported_protocols: TlsProtocol::ALL
+            .into_iter()
+            .map(|p| ProtocolSupport {
+                protocol: p,
+                supported: versions.contains(&p),
+                preferred: p == hello.protocol,
+            })
+            .collect(),
+        cipher_suites: suites,
+        key_groups: scan.groups,
+        dh_bits: scan.dh_bits,
+        server_cipher_order: scan.server_order,
+        scan_complete: scan.complete,
+        certificate_chain: hello.chain,
+        secure_renegotiation: scan.secure_renegotiation,
+        compression: scan.compression,
+        ocsp_stapling: !hello.ocsp_response.is_empty(),
+        ocsp_response: hello.ocsp_response,
+        trust_verified: trust == TrustStatus::Trusted,
+        trust,
+        key_proven: hello.key_proven,
+        handshake_ms: ms(hello.elapsed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Target;
+
+    #[test]
+    fn targets_are_read_however_they_are_written() {
+        for (text, host, port) in [
+            ("Example.com", "example.com", 443),
+            ("https://example.com/a?b=c", "example.com", 443),
+            ("example.com:8443", "example.com", 8443),
+            ("http://example.com:8080/", "example.com", 8080),
+            ("example.com.", "example.com", 443),
+            ("münchen.example", "xn--mnchen-3ya.example", 443),
+            ("192.0.2.1:993", "192.0.2.1", 993),
+            ("2001:db8::1", "2001:db8::1", 443),
+            ("[2001:db8::1]:8443", "2001:db8::1", 8443),
+        ] {
+            let t = Target::parse(text).unwrap();
+            assert_eq!((t.host.as_str(), t.port), (host, port), "{text}");
+            assert_eq!(Target::parse(&t.label()).unwrap(), t);
+        }
+        for bad in ["", "two words", "https://", "a:99999"] {
+            assert!(Target::parse(bad).is_err(), "{bad}");
+        }
+    }
 }

@@ -3,7 +3,7 @@
 //! This module contains error types, progress indicators, and other utilities.
 
 pub mod error;
-pub mod progress;
+pub mod files;
 
 pub use error::{
     CertFileError, CertificateError, ConfigError, DnsError, OcspError, ReportError, Result,

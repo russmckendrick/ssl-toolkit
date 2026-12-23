@@ -1,8 +1,8 @@
-//! Certificate file reading and format detection
-//!
-//! Auto-detects PEM, DER, and PKCS#12 formats and extracts DER-encoded certificates.
+//! Read certificates and keys from PEM, DER and PKCS#12 files
 
+use super::key_match;
 use crate::utils::CertFileError;
+use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
 use std::path::Path;
 use x509_parser::prelude::*;
 
@@ -14,65 +14,130 @@ pub enum DetectedFormat {
     Pkcs12,
 }
 
-impl std::fmt::Display for DetectedFormat {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl DetectedFormat {
+    pub fn extension(self) -> &'static str {
         match self {
-            DetectedFormat::Pem => write!(f, "PEM"),
-            DetectedFormat::Der => write!(f, "DER"),
-            DetectedFormat::Pkcs12 => write!(f, "PKCS#12"),
+            DetectedFormat::Pem => "pem",
+            DetectedFormat::Der => "der",
+            DetectedFormat::Pkcs12 => "p12",
         }
     }
 }
 
-/// Detect the format of a certificate file by inspecting its contents
-pub fn detect_format(path: &Path) -> Result<DetectedFormat, CertFileError> {
-    let data = std::fs::read(path).map_err(|e| CertFileError::FileReadError {
-        path: path.display().to_string(),
-        message: e.to_string(),
-    })?;
+impl std::fmt::Display for DetectedFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DetectedFormat::Pem => "PEM",
+            DetectedFormat::Der => "DER",
+            DetectedFormat::Pkcs12 => "PKCS#12",
+        })
+    }
+}
 
-    detect_format_from_bytes(&data)
+/// Everything useful in a file
+#[derive(Debug)]
+pub struct Contents {
+    pub format: DetectedFormat,
+    /// DER, in file order
+    pub certificates: Vec<Vec<u8>>,
+    /// The first private key, as PKCS#8 DER
+    pub key: Option<Vec<u8>>,
+}
+
+fn unreadable(path: &Path, message: impl Into<String>) -> CertFileError {
+    CertFileError::FileReadError {
+        path: path.display().to_string(),
+        message: message.into(),
+    }
+}
+
+fn load(path: &Path) -> Result<Vec<u8>, CertFileError> {
+    std::fs::read(path).map_err(|e| unreadable(path, e.to_string()))
 }
 
 /// Detect format from raw bytes
 pub fn detect_format_from_bytes(data: &[u8]) -> Result<DetectedFormat, CertFileError> {
-    // Check for PEM markers
-    if let Ok(text) = std::str::from_utf8(data) {
-        if text.contains("-----BEGIN ") {
-            return Ok(DetectedFormat::Pem);
-        }
+    // PEM files may carry notes in any encoding around the blocks.
+    if data.windows(11).any(|w| w == b"-----BEGIN ") {
+        return Ok(DetectedFormat::Pem);
     }
-
-    // Check for PKCS#12 magic: ASN.1 SEQUENCE containing pkcs7-data OID
-    if data.len() > 4 && data[0] == 0x30 && is_likely_pkcs12(data) {
+    // PKCS#12 opens with the pkcs7-data identifier near the start.
+    const PKCS7_DATA: &[u8] = &[
+        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01,
+    ];
+    let start = &data[..data.len().min(50)];
+    if data.first() == Some(&0x30) && start.windows(PKCS7_DATA.len()).any(|w| w == PKCS7_DATA) {
         return Ok(DetectedFormat::Pkcs12);
     }
-
-    // Try parsing as DER X.509
-    if X509Certificate::from_der(data).is_ok() {
+    if data.first() == Some(&0x30) {
         return Ok(DetectedFormat::Der);
     }
-
-    // If none matched but starts with 0x30 (ASN.1 SEQUENCE), assume DER
-    if !data.is_empty() && data[0] == 0x30 {
-        return Ok(DetectedFormat::Der);
-    }
-
     Err(CertFileError::UnsupportedFormat {
         format: "unknown (could not detect PEM, DER, or PKCS#12)".to_string(),
     })
 }
 
-/// Heuristic to distinguish PKCS#12 from plain DER certificate.
-fn is_likely_pkcs12(data: &[u8]) -> bool {
-    // Look for the pkcs7-data OID: 06 09 2a 86 48 86 f7 0d 01 07 01
-    let pkcs7_data_oid: [u8; 11] = [
-        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
-    ];
-    let search_len = data.len().min(50);
-    data[..search_len]
-        .windows(pkcs7_data_oid.len())
-        .any(|w| w == pkcs7_data_oid)
+/// Read the certificates and private key in a file
+pub fn read_file(path: &Path, password: Option<&str>) -> Result<Contents, CertFileError> {
+    let data = load(path)?;
+    let format = detect_format_from_bytes(&data).map_err(|e| unreadable(path, e.to_string()))?;
+    let (certificates, key) = match format {
+        DetectedFormat::Pem => {
+            let blocks = ::pem::parse_many(&data)
+                .map_err(|e| unreadable(path, format!("Failed to parse PEM: {e}")))?;
+            let certs = blocks
+                .iter()
+                .filter(|p| p.tag() == "CERTIFICATE")
+                .map(|p| p.contents().to_vec())
+                .collect();
+            // An unreadable key only matters to someone who needs the key.
+            let key = blocks
+                .iter()
+                .find_map(|p| key_match::to_pkcs8(p.tag(), p.contents()).ok());
+            (certs, key)
+        }
+        DetectedFormat::Der => {
+            if X509Certificate::from_der(&data).is_ok() {
+                (vec![data], None)
+            } else {
+                (Vec::new(), key_match::to_pkcs8("", &data).ok())
+            }
+        }
+        DetectedFormat::Pkcs12 => read_pkcs12(&data, path, password.unwrap_or(""))?,
+    };
+    Ok(Contents {
+        format,
+        certificates,
+        key,
+    })
+}
+
+type CertsAndKey = (Vec<Vec<u8>>, Option<Vec<u8>>);
+
+fn read_pkcs12(data: &[u8], path: &Path, password: &str) -> Result<CertsAndKey, CertFileError> {
+    let store =
+        KeyStore::from_pkcs12(data, password, Pkcs12ImportPolicy::Relaxed).map_err(|e| {
+            CertFileError::Pkcs12Error {
+                message: format!(
+                    "could not open {}. Is the password right? ({e})",
+                    path.display()
+                ),
+            }
+        })?;
+    let (mut certs, mut key) = (Vec::new(), None);
+    for (_, entry) in store.entries() {
+        match entry {
+            KeyStoreEntry::PrivateKeyChain(chain) => {
+                // The key's own certificates go first, whatever order the file has.
+                let own = chain.certs().iter().map(|c| c.as_der().to_vec());
+                certs.splice(0..0, own);
+                key.get_or_insert(chain.key().as_der().to_vec());
+            }
+            KeyStoreEntry::Certificate(cert) => certs.push(cert.as_der().to_vec()),
+            _ => {}
+        }
+    }
+    Ok((certs, key))
 }
 
 /// Read certificates from a file, returning DER-encoded certificate bytes.
@@ -80,100 +145,9 @@ pub fn read_certificates(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Vec<Vec<u8>>, CertFileError> {
-    let data = std::fs::read(path).map_err(|e| CertFileError::FileReadError {
-        path: path.display().to_string(),
-        message: e.to_string(),
-    })?;
-
-    let format = detect_format_from_bytes(&data)?;
-
-    match format {
-        DetectedFormat::Pem => read_pem_certificates(&data, path),
-        DetectedFormat::Der => read_der_certificate(&data, path),
-        DetectedFormat::Pkcs12 => read_pkcs12_certificates(&data, path, password),
+    let contents = read_file(path, password)?;
+    if contents.certificates.is_empty() {
+        return Err(unreadable(path, "there is no certificate in this file"));
     }
-}
-
-/// Read all CERTIFICATE blocks from PEM data
-fn read_pem_certificates(data: &[u8], path: &Path) -> Result<Vec<Vec<u8>>, CertFileError> {
-    let pems = ::pem::parse_many(data).map_err(|e| CertFileError::FileReadError {
-        path: path.display().to_string(),
-        message: format!("Failed to parse PEM: {}", e),
-    })?;
-
-    let certs: Vec<Vec<u8>> = pems
-        .into_iter()
-        .filter(|p| p.tag() == "CERTIFICATE")
-        .map(|p| p.into_contents())
-        .collect();
-
-    if certs.is_empty() {
-        return Err(CertFileError::FileReadError {
-            path: path.display().to_string(),
-            message: "No CERTIFICATE blocks found in PEM file".to_string(),
-        });
-    }
-
-    Ok(certs)
-}
-
-/// Read a single DER-encoded certificate
-fn read_der_certificate(data: &[u8], path: &Path) -> Result<Vec<Vec<u8>>, CertFileError> {
-    X509Certificate::from_der(data).map_err(|e| CertFileError::FileReadError {
-        path: path.display().to_string(),
-        message: format!("Failed to parse DER certificate: {:?}", e),
-    })?;
-
-    Ok(vec![data.to_vec()])
-}
-
-/// Read certificates from a PKCS#12 container
-fn read_pkcs12_certificates(
-    data: &[u8],
-    path: &Path,
-    password: Option<&str>,
-) -> Result<Vec<Vec<u8>>, CertFileError> {
-    let pwd = password.unwrap_or("");
-
-    let keystore =
-        p12_keystore::KeyStore::from_pkcs12(data, pwd).map_err(|e| CertFileError::Pkcs12Error {
-            message: format!("Failed to parse PKCS#12 from {}: {}", path.display(), e),
-        })?;
-
-    let mut certs = Vec::new();
-
-    // Extract certificates from all entries
-    for (_alias, entry) in keystore.entries() {
-        match entry {
-            p12_keystore::KeyStoreEntry::PrivateKeyChain(chain) => {
-                for cert in chain.chain() {
-                    certs.push(cert.as_der().to_vec());
-                }
-            }
-            p12_keystore::KeyStoreEntry::Certificate(cert) => {
-                certs.push(cert.as_der().to_vec());
-            }
-        }
-    }
-
-    if certs.is_empty() {
-        return Err(CertFileError::Pkcs12Error {
-            message: format!("No certificates found in PKCS#12 file: {}", path.display()),
-        });
-    }
-
-    Ok(certs)
-}
-
-/// Read raw PEM blocks of any type from a file
-pub fn read_pem_blocks(path: &Path) -> Result<Vec<::pem::Pem>, CertFileError> {
-    let data = std::fs::read(path).map_err(|e| CertFileError::FileReadError {
-        path: path.display().to_string(),
-        message: e.to_string(),
-    })?;
-
-    ::pem::parse_many(data).map_err(|e| CertFileError::FileReadError {
-        path: path.display().to_string(),
-        message: format!("Failed to parse PEM: {}", e),
-    })
+    Ok(contents.certificates)
 }

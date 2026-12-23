@@ -1,5 +1,7 @@
 # Output Style Guide
 
+> **Note:** This is a **historical document** about the first interface. The current design lives in `src/brand.rs` and `src/tui/draw.rs`, and is described in [architecture.md](architecture.md).
+
 This document defines the visual and interaction standards for the SSL Toolkit CLI output and pager view.
 
 ## Box Drawing Characters

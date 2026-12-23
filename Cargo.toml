@@ -1,38 +1,46 @@
 [package]
 name = "ssl-toolkit"
-version = "0.0.7"
-edition = "2021"
-description = "SSL/TLS diagnostic tool with CLI interface"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Check, watch and fix TLS from your terminal"
 authors = ["Russ McKendrick"]
 license = "MIT"
+repository = "https://github.com/russmckendrick/ssl-toolkit"
+homepage = "https://www.ssl-toolkit.dev/"
+keywords = ["tls", "ssl", "certificate", "tui", "security"]
+categories = ["command-line-utilities", "network-programming"]
+exclude = ["assets/media", ".github"]
 
 [dependencies]
-# CLI
+# Command line
 clap = { version = "4", features = ["derive"] }
+console = "0.16"
+indicatif = "0.18"
+
+# Full-screen interface
+ratatui = "0.30.2"
+crossterm = "0.29"
+unicode-width = "0.2"
 
 # Async
 tokio = { version = "1", features = ["full"] }
 
-# CLI Output
-console = "0.15"
-inquire = "0.7"
-comfy-table = "7"
-serde_json = "1"
-
 # DNS
-hickory-resolver = "0.25"
-hickory-proto = "0.25"
+hickory-resolver = { version = "0.26", features = ["system-config", "tokio"] }
+psl = "2"
+whois-rust = { version = "1.6", features = ["tokio"] }
 
-# TLS
-rustls = "0.23"
-tokio-rustls = "0.26"
-native-tls = "0.2"
-tokio-native-tls = "0.3"
-webpki-roots = "0.26"
-rustls-pki-types = "1"
+# TLS and HTTP. Everything runs on rustls with ring, so no system TLS library
+# is needed. Old protocol versions are probed with hand-built handshakes.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
 
-# Certificate parsing
-x509-parser = { version = "0.16", features = ["verify"] }
+# Certificates and keys
+x509-parser = { version = "0.18", features = ["verify"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 sha1 = "0.10"
 sha2 = "0.10"
 pem = "3"
@@ -40,46 +48,33 @@ pkcs8 = { version = "0.10", features = ["pem", "std"] }
 rsa = { version = "0.9", features = ["pem"] }
 p256 = { version = "0.13", features = ["pem"] }
 p384 = { version = "0.13", features = ["pem"] }
-p12-keystore = "0.1"
+p12-keystore = "0.4"
+rand = "0.8"
+base64 = "0.22"
 
-# Progress
-indicatif = "0.17"
-
-# Configuration
+# Data, configuration and exports
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
-
-# Templating
+serde_json = "1"
+toml = "1"
+dirs = "6"
 minijinja = "2"
-
-# Calendar
-icalendar = "0.16"
-
-# Time
+icalendar = "0.17"
 chrono = { version = "0.4", features = ["serde"] }
 
-# Logging
+# Logging and errors
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-# Errors
 thiserror = "2"
 anyhow = "1"
 
-# Display
-unicode-width = "0.2"
-base64 = "0.22"
-
-# HTTP client (for OCSP)
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-
-# WHOIS
-whois-rust = { version = "1.6", features = ["tokio"] }
-ratatui = "0.30.0"
-crossterm = "0.29.0"
-ansi-to-tui = "8.0.1"
-
 [dev-dependencies]
-wiremock = "0.6"
-tokio-test = "0.4"
 tempfile = "3"
+time = "0.3"
+
+# Making RSA keys is painfully slow without optimisation, even in tests.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+strip = true

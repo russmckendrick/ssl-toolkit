@@ -234,6 +234,9 @@ pub enum CertFileError {
 
     #[error("Chain validation failed: {message}")]
     ChainError { message: String },
+
+    #[error("Could not create it: {message}")]
+    CreateError { message: String },
 }
 
 /// Result type alias using ToolkitError

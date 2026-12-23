@@ -1,4 +1,4 @@
-use ssl_toolkit::cert_ops::{detect_format_from_bytes, DetectedFormat};
+use ssl_toolkit::cert_ops::{DetectedFormat, detect_format_from_bytes};
 
 #[test]
 fn test_detect_pem_format() {

@@ -11,7 +11,7 @@ use whois_rust::{WhoIs, WhoIsLookupOptions};
 const SERVERS_JSON: &str = include_str!("servers.json");
 
 /// WHOIS lookup result
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct WhoisInfo {
     /// Domain registrar
     pub registrar: Option<String>,
@@ -26,6 +26,7 @@ pub struct WhoisInfo {
     /// Domain status
     pub status: Vec<String>,
     /// Raw WHOIS response
+    #[serde(skip)]
     pub raw: String,
 }
 
@@ -49,10 +50,10 @@ impl WhoisChecker {
     /// Perform a WHOIS lookup for the given domain.
     /// Automatically extracts the registered domain (strips subdomains like www.).
     pub async fn lookup(&self, domain: &str) -> Result<WhoisInfo, WhoisError> {
-        let domain = extract_registered_domain(domain);
+        let domain = crate::dns::registered_domain(domain);
         let mut last_error = None;
 
-        for attempt in 0..self.retry_count {
+        for attempt in 0..self.retry_count.max(1) {
             if attempt > 0 {
                 // Exponential backoff
                 let delay = self.backoff_base * 2u32.pow(attempt - 1);
@@ -61,6 +62,8 @@ impl WhoisChecker {
 
             match self.do_lookup(&domain).await {
                 Ok(info) => return Ok(info),
+                // A server that did not answer in time will not do so now either.
+                Err(e @ WhoisError::Timeout { .. }) => return Err(e),
                 Err(e) => {
                     last_error = Some(e);
                 }
@@ -128,27 +131,28 @@ fn build_whois_info(raw: &str) -> WhoisInfo {
         raw: raw.to_string(),
     };
 
-    // Track whether we're inside a "Registrar:" block (Nominet .uk style)
-    let mut in_registrar_block = false;
+    // Nominet (.uk) puts the registrar on its own line, indented under the heading:
+    //     Registrar:
+    //         Example Ltd [Tag = EX]
+    let mut under_registrar: Option<usize> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_lowercase();
 
-        // Detect Nominet-style indented registrar block:
-        //   Registrar:
-        //       Name:    Some Registrar Ltd
-        if in_registrar_block {
-            if line.starts_with(' ') || line.starts_with('\t') {
-                // Indented line inside registrar block
-                if info.registrar.is_none() && lower.trim_start().starts_with("name:") {
-                    info.registrar = extract_full_value(trimmed).filter(|s| !s.is_empty());
+        let indent = line.len() - line.trim_start().len();
+        if let Some(heading) = under_registrar {
+            if trimmed.is_empty() {
+                under_registrar = None;
+            } else if indent > heading {
+                let name = trimmed.strip_prefix("Name:").unwrap_or(trimmed);
+                let name = name.split("[Tag").next().unwrap_or(name).trim();
+                if info.registrar.is_none() && !name.is_empty() {
+                    info.registrar = Some(name.to_string());
                 }
-                // Stay in registrar block for subsequent indented lines
                 continue;
             } else {
-                // Non-indented line ends the block
-                in_registrar_block = false;
+                under_registrar = None;
             }
         }
 
@@ -162,8 +166,7 @@ fn build_whois_info(raw: &str) -> WhoisInfo {
             if val.is_some() {
                 info.registrar = val;
             } else if lower == "registrar:" {
-                // Empty value after "Registrar:" — enter indented block mode
-                in_registrar_block = true;
+                under_registrar = Some(indent);
             }
         }
 
@@ -200,67 +203,30 @@ fn build_whois_info(raw: &str) -> WhoisInfo {
         }
 
         // Nameservers
-        if lower.starts_with("name server:") || lower.starts_with("nserver:") {
-            if let Some(ns) = extract_value(trimmed) {
-                let ns = ns.to_lowercase();
-                if !ns.is_empty() && !info.nameservers.contains(&ns) {
-                    info.nameservers.push(ns);
-                }
+        if (lower.starts_with("name server:") || lower.starts_with("nserver:"))
+            && let Some(ns) = extract_value(trimmed)
+        {
+            let ns = ns.to_lowercase();
+            if !ns.is_empty() && !info.nameservers.contains(&ns) {
+                info.nameservers.push(ns);
             }
         }
 
         // Domain status
         if lower.starts_with("domain status:") || lower.starts_with("status:") {
-            if let Some(status) = extract_value(trimmed) {
-                if !status.is_empty() && !info.status.contains(&status) {
-                    info.status.push(status);
-                }
+            // Codes are followed by a link that explains them.
+            let code =
+                extract_value(trimmed).and_then(|v| v.split_whitespace().next().map(String::from));
+            if let Some(status) = code
+                && !status.is_empty()
+                && !info.status.contains(&status)
+            {
+                info.status.push(status);
             }
         }
     }
 
     info
-}
-
-/// Extract the registered domain from a full domain name.
-/// e.g. "www.russ.fm" → "russ.fm", "sub.example.co.uk" → "example.co.uk"
-fn extract_registered_domain(domain: &str) -> String {
-    let domain = domain.trim().trim_end_matches('.');
-
-    let parts: Vec<&str> = domain.split('.').collect();
-    if parts.len() <= 2 {
-        return domain.to_string();
-    }
-
-    // Known two-part TLDs (public suffix approximation)
-    let two_part_tlds = [
-        "co.uk", "org.uk", "me.uk", "net.uk", "ac.uk", "co.jp", "or.jp", "ne.jp", "ac.jp",
-        "com.au", "net.au", "org.au", "edu.au", "co.nz", "net.nz", "org.nz", "co.za", "org.za",
-        "web.za", "com.br", "net.br", "org.br", "com.mx", "org.mx", "net.mx", "com.cn", "net.cn",
-        "org.cn", "co.in", "net.in", "org.in", "co.kr", "or.kr", "ne.kr", "com.tw", "org.tw",
-        "net.tw", "com.sg", "net.sg", "org.sg", "com.hk", "net.hk", "org.hk", "co.il", "org.il",
-        "net.il", "com.ar", "net.ar", "org.ar", "com.tr", "net.tr", "org.tr", "co.th", "or.th",
-        "in.th", "com.my", "net.my", "org.my", "co.id", "or.id", "web.id", "com.ph", "net.ph",
-        "org.ph", "com.vn", "net.vn", "org.vn", "co.ke", "or.ke", "com.ng", "net.ng", "org.ng",
-        "co.tz", "or.tz", "com.ua", "net.ua", "org.ua", "com.pl", "net.pl", "org.pl", "co.hu",
-        "org.hu", "com.ro", "org.ro", "co.at", "or.at", "com.de", "org.de", "com.es", "org.es",
-        "nom.es", "com.pt", "org.pt", "co.it", "asso.fr", "nom.fr", "gov.uk", "gov.au", "gov.in",
-        "gov.br", "edu.au", "edu.cn",
-    ];
-
-    let lower = domain.to_lowercase();
-    for tld in &two_part_tlds {
-        if lower.ends_with(tld) {
-            // registered domain = label + two-part TLD → need 3 parts from the end
-            if parts.len() >= 3 {
-                return parts[parts.len() - 3..].join(".");
-            }
-            return domain.to_string();
-        }
-    }
-
-    // Default: registered domain is last two labels
-    parts[parts.len() - 2..].join(".")
 }
 
 /// Extract value after the first colon (first segment only)
@@ -276,6 +242,48 @@ fn extract_full_value(line: &str) -> Option<String> {
 
 impl Default for WhoisChecker {
     fn default() -> Self {
-        Self::new(Duration::from_secs(10), 3, Duration::from_millis(1000))
+        Self::new(Duration::from_secs(10), 2, Duration::from_millis(1000))
+    }
+}
+
+impl WhoisInfo {
+    /// Days until the registration runs out, where the date can be read
+    pub fn days_until_expiry(&self) -> Option<i64> {
+        let date = read_date(self.expires.as_deref()?)?;
+        Some((date - chrono::Utc::now().date_naive()).num_days())
+    }
+}
+
+/// Registries write dates in many ways
+fn read_date(text: &str) -> Option<chrono::NaiveDate> {
+    let day = text.split(['T', ' ']).next()?;
+    ["%Y-%m-%d", "%d-%b-%Y", "%Y.%m.%d", "%d.%m.%Y", "%Y/%m/%d"]
+        .iter()
+        .find_map(|f| chrono::NaiveDate::parse_from_str(day, f).ok())
+}
+
+/// A registry's date in one style, or as it was if it makes no sense
+pub fn tidy_date(text: &str) -> String {
+    read_date(text).map_or_else(|| text.to_string(), |d| d.format("%-d %b %Y").to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_both_common_layouts() {
+        let gtld = build_whois_info(
+            "Registrar: Example, Inc.\nRegistry Expiry Date: 2099-08-13T04:00:00Z\nName Server: A.NS.EXAMPLE\nDomain Status: ok https://icann.org/epp#ok\n",
+        );
+        assert_eq!(gtld.registrar.as_deref(), Some("Example, Inc."));
+        assert_eq!(gtld.status, ["ok"]);
+        assert_eq!(gtld.nameservers, ["a.ns.example"]);
+        assert!(gtld.days_until_expiry().unwrap() > 20_000);
+        let uk = build_whois_info(
+            "    Registrar:\n        Example Ltd [Tag = EX]\n\n    Relevant dates:\n        Registered on: 26-Nov-1996\n        Expiry date:  26-Nov-2099\n",
+        );
+        assert_eq!(uk.registrar.as_deref(), Some("Example Ltd"));
+        assert!(uk.days_until_expiry().unwrap() > 20_000);
     }
 }
