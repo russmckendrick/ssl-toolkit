@@ -4,7 +4,7 @@
 2. Merge to `main`, and wait for Checks to pass.
 3. Push a tag with the same version: `git tag v1.1.0 && git push origin v1.1.0`.
 
-The Release workflow builds everything, signs it, makes the GitHub release, and then updates Homebrew and winget. To try the builds without releasing, run it by hand from the Actions page: it publishes nothing, and the files are on the run's page.
+The Release workflow builds everything, signs it, makes the GitHub release, updates Homebrew and winget, and has the website built again. To try the builds without releasing, run it by hand from the Actions page: it publishes nothing, and the files are on the run's page.
 
 | File | Signed | Goes to |
 |------|--------|---------|
@@ -35,8 +35,11 @@ These are the same as in `tokenuse` and `sonibar`. GitHub never shows a secret a
 | `CERTUM_CERT_SHA1` | Thumbprint of the certificate |
 | `WINGET_CREATE_GITHUB_TOKEN` | Classic token with `public_repo` and `workflow`, that can push to the `winget-pkgs` fork |
 | `HOMEBREW_TAP_TOKEN` | Token that can push to `homebrew-tap` |
+| `WEBSITE_DEPLOY_HOOK` | Address that starts a build of the website. Anyone who has it can start one |
 
 A secret that still says `REPLACE_ME` counts as missing. A release stops at once if any of the `APPLE_*` secrets or `KEYCHAIN_PASSWORD` is missing, because macOS will not open an app that is not signed. Without all three `CERTUM_*` secrets the Windows files are made but not signed, and SmartScreen warns about them.
+
+To make `WEBSITE_DEPLOY_HOOK`, open the website's Worker in the Cloudflare dashboard, go to **Settings > Builds > Deploy Hooks**, and create one for `main`. Without it the release works, and the website is not built again.
 
 ## Windows signing
 

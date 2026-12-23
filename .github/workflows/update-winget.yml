@@ -1,4 +1,4 @@
-name: Update winget
+name: "📦 Update winget"
 
 # Asks microsoft/winget-pkgs to take a new version of the desktop app. The
 # first version has to be sent by hand: see docs/releasing.md. Until that has
@@ -25,9 +25,10 @@ env:
 
 jobs:
   update-winget:
+    name: "📦 Send to winget"
     runs-on: ubuntu-latest
     steps:
-      - name: Check the token and the package
+      - name: "🚦 Check the token and the package"
         id: ready
         env:
           GH_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
@@ -53,7 +54,7 @@ jobs:
           fi
           echo "go=true" >> "$GITHUB_OUTPUT"
 
-      - name: Find the installer
+      - name: "🔎 Find the installer"
         if: steps.ready.outputs.go == 'true'
         env:
           TAG: ${{ inputs.release_tag }}
@@ -75,9 +76,10 @@ jobs:
           echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
           echo "URL=$url" >> "$GITHUB_ENV"
 
-      - uses: cargo-bins/cargo-binstall@main
+      - name: "🧰 Install cargo-binstall"
+        uses: cargo-bins/cargo-binstall@main
         if: steps.ready.outputs.go == 'true'
-      - name: Send the new version
+      - name: "🚀 Send the new version"
         if: steps.ready.outputs.go == 'true'
         env:
           KOMAC_FORK_OWNER: ${{ github.repository_owner }}

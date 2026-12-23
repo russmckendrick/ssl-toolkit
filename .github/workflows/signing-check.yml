@@ -1,4 +1,4 @@
-name: Windows signing check
+name: "🔏 Windows signing check"
 
 # Proves the Certum SimplySign login and signtool work on a runner without
 # cutting a release. Each run spends one Certum login, and repeated failed
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   sign:
-    name: "Sign a throwaway executable"
+    name: "🪟 Sign a throwaway executable"
     runs-on: windows-latest
     timeout-minutes: 20
     # Shared with the Windows job in release.yml: one login at a time.
@@ -19,10 +19,10 @@ jobs:
       group: certum-simplysign
       cancel-in-progress: false
     steps:
-      - name: "Check out source"
+      - name: "📥 Check out the code"
         uses: actions/checkout@v6
       # A login with a placeholder would fail, and failed logins lock the account.
-      - name: "The secrets are set"
+      - name: "🔑 The secrets are set"
         shell: pwsh
         env:
           CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
@@ -34,14 +34,14 @@ jobs:
               throw "Set CERTUM_USERNAME, CERTUM_OTP_URI and CERTUM_CERT_SHA1 first. See docs/releasing.md"
             }
           }
-      - name: "Open the SimplySign session"
+      - name: "🔑 Open the SimplySign session"
         shell: pwsh
         env:
           CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
           CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
           CERTUM_CERT_SHA1: ${{ secrets.CERTUM_CERT_SHA1 }}
         run: ./.github/scripts/Connect-SimplySign.ps1
-      - name: "Sign and verify"
+      - name: "🔏 Sign and verify"
         shell: pwsh
         env:
           CERTUM_CERT_SHA1: ${{ secrets.CERTUM_CERT_SHA1 }}
