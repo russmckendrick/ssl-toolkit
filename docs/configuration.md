@@ -35,11 +35,21 @@ These go under `[ssl]`.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
+| `enabled` | true | Look up who registered the domain. `--skip-whois` wins over this |
 | `timeout_secs` | 10 | How long to wait for the registry |
 | `retry_count` | 2 | How often to try again |
 | `backoff_base_ms` | 1000 | First wait before trying again. It doubles each time |
 
 These go under `[whois]`.
+
+## The desktop app
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `appearance` | system | `system`, `light` or `dark` |
+| `check_for_updates` | true | Look for a new release when the app opens, and once a day |
+
+These go under `[desktop]`. The app's Settings page writes these, and the timeout, WHOIS and resolvers, into the same file.
 
 ## Environment
 
@@ -49,4 +59,4 @@ These go under `[whois]`.
 | `NO_COLOR` | Use no colour |
 | `RUST_LOG` | Print what goes on inside, such as `ssl_toolkit=debug` |
 
-The theme and message files of the first version are gone. Colours are part of the brand and live in `src/brand.rs`.
+The theme and message files of the first version are gone. Colours are part of the brand and live in `crates/ssl-toolkit-core/src/brand.rs`.

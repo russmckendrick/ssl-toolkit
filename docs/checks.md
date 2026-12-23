@@ -1,6 +1,6 @@
 # Checks and grades
 
-A check runs these steps, side by side where one does not need another. The code that runs them is in `src/runner.rs`.
+A check runs these steps, side by side where one does not need another. The code that runs them is in `crates/ssl-toolkit-core/src/runner.rs`.
 
 | Step | Code | What it finds |
 |------|------|---------------|
@@ -51,12 +51,12 @@ Some problems cap the total, however good the rest is:
 | A- | 90 | B- | 80 | C- | 70 |
 | D | 60 | F | 0 | | |
 
-The grade is a pure function of what was found (`assess/mod.rs`). The fix simulator changes the findings and runs the same function, so what it promises is what the next check will say.
+The grade is a pure function of what was found (`assess/mod.rs`). The fix simulator changes the findings and runs the same function, so what it promises is what the next check will say. `Facts::with_tls12` does the same in reverse: it lets older clients back in on a server with only TLS 1.3. For Cloudflare it adds the ciphers Cloudflare turns on, weak ones included, and for the rest only strong ones.
 
 A CAA record and post-quantum key exchange are advice, and cost nothing.
 
 ## DNS troubleshooting
 
-`ssl-toolkit dns` and the DNS screen use `dns/report.rs`. It looks up the usual records, asks every resolver, finds the zone, and asks each of its name servers directly. It then reports what does not fit: names that do not exist, resolvers with other answers, name servers that fail or hold another version of the zone, a single name server, and a CNAME that hides the zone's other records.
+`ssl-toolkit-cli dns` and the DNS screen use `dns/report.rs`. It looks up the usual records, asks every resolver, finds the zone, and asks each of its name servers directly. It then reports what does not fit: names that do not exist, resolvers with other answers, name servers that fail or hold another version of the zone, a single name server, and a CNAME that hides the zone's other records.
 
 One bad answer proves little, so timeouts and SERVFAIL are asked again before they count.

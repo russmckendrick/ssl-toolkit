@@ -1,0 +1,68 @@
+[package]
+name = "ssl-toolkit-core"
+description = "The checks behind ssl-toolkit, shared by its command line and desktop app"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+
+[features]
+# Lets the command line use the options here as clap values
+clap = ["dep:clap"]
+# Made-up results, for tests in the other crates
+samples = []
+
+[dependencies]
+clap = { workspace = true, optional = true }
+
+# Async
+tokio.workspace = true
+
+# DNS
+hickory-resolver.workspace = true
+psl = "2"
+whois-rust = { version = "1.6", features = ["tokio"] }
+
+# TLS and HTTP. Everything runs on rustls with ring, so no system TLS library
+# is needed. Old protocol versions are probed with hand-built handshakes.
+rustls.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
+
+# Certificates and keys
+x509-parser = { version = "0.18", features = ["verify"] }
+rcgen.workspace = true
+sha1 = "0.10"
+sha2 = "0.10"
+pem = "3"
+pkcs8 = { version = "0.10", features = ["pem", "std"] }
+rsa = { version = "0.9", features = ["pem"] }
+p256 = { version = "0.13", features = ["pem"] }
+p384 = { version = "0.13", features = ["pem"] }
+p12-keystore = "0.4"
+rand = "0.8"
+base64 = "0.22"
+
+# Data, configuration and exports
+serde.workspace = true
+serde_json.workspace = true
+toml = "1"
+toml_edit = "0.25"
+dirs = "6"
+minijinja = "2"
+icalendar = "0.17"
+chrono.workspace = true
+
+# Logging and errors
+tracing = "0.1"
+thiserror = "2"
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+time = "0.3"

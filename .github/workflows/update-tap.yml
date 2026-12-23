@@ -1,81 +1,89 @@
 name: Update Homebrew Tap
 
 on:
-  workflow_run:
-    workflows: ["Release"]
-    types: [completed]
-  workflow_dispatch:  # Allows manual triggering
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: The release to use. Leave empty for the latest.
+        required: false
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   update-tap:
     runs-on: ubuntu-latest
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
     steps:
       - name: Get release version
         id: version
+        env:
+          TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION=$(curl -s https://api.github.com/repos/${{ github.repository }}/releases/latest | jq -r .tag_name)
+          VERSION="${TAG:-$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Using version: ${VERSION}"
 
-      - name: Debug Event Info
-        run: |
-          echo "Event name: ${{ github.event_name }}"
-          echo "Version: ${{ steps.version.outputs.version }}"
-          echo "Ref: ${GITHUB_REF}"
-
       - name: Download checksums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p build
-          VERSION=${{ steps.version.outputs.version }}
-          for artifact in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64; do
-            curl -L --fail -o "build/ssl-toolkit-${artifact}.sha256" \
-              "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-${artifact}.sha256"
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${VERSION}"
+          # Releases up to 1.0.0 have other names, so this cannot go back to one.
+          for artifact in cli-darwin-amd64 cli-darwin-arm64 cli-linux-amd64 cli-linux-arm64 macos-universal.dmg; do
+            curl -L --fail --retry 5 --retry-all-errors -o "build/ssl-toolkit-${artifact}.sha256" \
+              "${base}/ssl-toolkit-${artifact}.sha256"
           done
 
       - name: Clone homebrew-tap
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: ${{ github.repository_owner }}/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: homebrew-tap
 
-      - name: Update Formula
+      - name: Update the formula and the cask
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION=${{ steps.version.outputs.version }}
           echo "Updating formula for version: ${VERSION}"
-          DARWIN_AMD64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-darwin-amd64.sha256)
-          DARWIN_ARM64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-darwin-arm64.sha256)
-          LINUX_AMD64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-linux-amd64.sha256)
-          LINUX_ARM64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-linux-arm64.sha256)
+          DARWIN_AMD64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-cli-darwin-amd64.sha256)
+          DARWIN_ARM64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-cli-darwin-arm64.sha256)
+          LINUX_AMD64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-cli-linux-amd64.sha256)
+          LINUX_ARM64_SHA=$(cut -d' ' -f1 build/ssl-toolkit-cli-linux-arm64.sha256)
 
           cd homebrew-tap
           mkdir -p Formula
 
-          cat > Formula/ssl-toolkit.rb << EOF
-          class SslToolkit < Formula
-            desc "SSL certificate toolkit"
+          cat > Formula/ssl-toolkit-cli.rb << EOF
+          class SslToolkitCli < Formula
+            desc "Check, watch and fix TLS from your terminal"
             homepage "https://github.com/${{ github.repository }}"
             version "${VERSION#v}"
 
             on_macos do
               if Hardware::CPU.arm?
-                url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-darwin-arm64"
+                url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-cli-darwin-arm64"
                 sha256 "${DARWIN_ARM64_SHA}"
               else
-                url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-darwin-amd64"
+                url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-cli-darwin-amd64"
                 sha256 "${DARWIN_AMD64_SHA}"
               end
             end
 
             on_linux do
               if Hardware::CPU.arm?
-                url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-linux-arm64"
+                url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-cli-linux-arm64"
                 sha256 "${LINUX_ARM64_SHA}"
               else
-                url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-linux-amd64"
+                url "https://github.com/${{ github.repository }}/releases/download/${VERSION}/ssl-toolkit-cli-linux-amd64"
                 sha256 "${LINUX_AMD64_SHA}"
               end
             end
@@ -84,17 +92,54 @@ jobs:
               os = OS.mac? ? "darwin" : "linux"
               arch = Hardware::CPU.arm? ? "arm64" : "amd64"
 
-              bin.install "ssl-toolkit-#{os}-#{arch}" => "ssl-toolkit"
+              bin.install "ssl-toolkit-cli-#{os}-#{arch}" => "ssl-toolkit-cli"
+            end
+
+            def caveats
+              "Up to 1.0.0 this command was called ssl-toolkit. That is now the desktop app."
             end
 
             test do
-              system "#{bin}/ssl-toolkit", "--version"
+              system "#{bin}/ssl-toolkit-cli", "--version"
             end
           end
           EOF
 
+          mkdir -p Casks
+          cat > Casks/ssl-toolkit.rb << EOF
+          cask "ssl-toolkit" do
+            version "${VERSION#v}"
+            sha256 "$(cut -d' ' -f1 ../build/ssl-toolkit-macos-universal.dmg.sha256)"
+
+            url "https://github.com/${{ github.repository }}/releases/download/v#{version}/ssl-toolkit-macos-universal.dmg"
+            name "ssl-toolkit"
+            desc "Check, watch and fix TLS"
+            homepage "https://ssl-toolkit.dev/"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            depends_on macos: ">= :monterey"
+
+            app "ssl-toolkit.app"
+          end
+          EOF
+
+          # The command's formula was called ssl-toolkit up to 1.0.0. This moves
+          # anyone who has it to the new name when they next upgrade.
+          rm -f Formula/ssl-toolkit.rb
+          [ -f formula_renames.json ] || echo '{}' > formula_renames.json
+          jq '. + {"ssl-toolkit": "ssl-toolkit-cli"}' formula_renames.json > renames.tmp
+          mv renames.tmp formula_renames.json
+
           git config user.name "GitHub Action"
           git config user.email "action@github.com"
-          git add Formula/ssl-toolkit.rb
+          git add -A -- Formula Casks formula_renames.json
+          if git diff --cached --quiet; then
+            echo "Already up to date"
+            exit 0
+          fi
           git commit -m "Update ssl-toolkit to ${VERSION}"
           git push

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ssl-toolkit
+GenericName=TLS checker
+Comment=Check, watch and fix TLS
+Exec=ssl-toolkit
+Icon=dev.ssl-toolkit.desktop
+Categories=Network;Security;Development;
+Keywords=TLS;SSL;certificate;DNS;
+Terminal=false
+StartupWMClass=dev.ssl-toolkit.desktop

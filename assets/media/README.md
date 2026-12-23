@@ -1,6 +1,6 @@
 # Images for sharing
 
-Everything in them is real: the windows show the program checking example.com.
+Everything in them is real: the dial shows the grade ssl-toolkit gives example.com, and the windows show the app checking it.
 
 | File | Size | Use it for |
 |------|------|------------|
@@ -20,15 +20,19 @@ The headers and covers keep their left side empty, because the profile picture s
 
 ## Alt text
 
-> The ssl-toolkit window in a terminal, checking example.com.
+> A dial showing a grade out of 100, beside the words "How good is your TLS?"
 
 For `linkedin-post.png` and `portrait.png`:
 
-> Two ssl-toolkit windows. The first gives example.com a D. The second shows an A+ after trying the fixes.
+> A dial showing an A+, with the words "From a D to an A+".
+
+For `x-post.png`:
+
+> The ssl-toolkit app, listing every TLS version and cipher that example.com accepts.
 
 ## Draw them again
 
-The script is in the [website's repository](https://github.com/russmckendrick/ssl-toolkit-website), because it uses the same recording and styles. With `pnpm dev` running there:
+The script is in the [website's repository](https://github.com/russmckendrick/ssl-toolkit-website), because it uses the same dial and styles. With `pnpm dev` running there:
 
 ```bash
 node scripts/media.mjs ../ssl-toolkit/assets/media
